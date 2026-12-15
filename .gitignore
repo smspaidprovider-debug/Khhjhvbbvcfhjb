@@ -1,0 +1,8 @@
+.env
+bot_data.json
+selenium_debug.log
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+.DS_Store
