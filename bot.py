@@ -1030,30 +1030,74 @@ def _is_geo_parameterized_proxy(host: str, username: str) -> bool:
         or "9proxy" in h
         or "-ssid-" in u
         or "-country-" in u
+        or "_country_" in u
+        or "-region-" in u
         or "-sst-" in u
     )
 
 
 def build_proxy_for_account(proxy_entry: Dict[str, str], uid: str, auto_country: bool = True) -> Dict[str, str]:
-    """Customize NiceProxy/9Proxy username with detected country short code + fresh sticky ssid."""
+    """Customize multi-provider proxy username with detected country short code cleanly."""
     scheme = proxy_entry.get("scheme", "http")
     host = proxy_entry["host"]
     port = proxy_entry["port"]
-    username = proxy_entry.get("username", "")
+    raw_username = proxy_entry.get("username", "")
+    username = raw_username
     password = proxy_entry.get("password", "")
     cc = detect_country_from_uid(uid) if auto_country else ""
+    host_low = host.lower()
+    is_nice_or_9 = ("niceproxy" in host_low) or ("9proxy" in host_low)
 
     if username and _is_geo_parameterized_proxy(host, username):
-        # Strip any trailing -country-xx / -city-xx / -state-xx / -isp-xx / -ssid-xx / -sst-x
-        base_user = re.split(r"-(?:country|city|state|isp|ssid|sst)-", username, maxsplit=1)[0]
-        if base_user:
-            rand_ssid = "".join(random.choices(string.ascii_letters + string.digits, k=10))
-            parts = [base_user]
-            if cc:
-                parts.append(f"country-{cc}")
-            parts.append(f"ssid-{rand_ssid}")
-            parts.append("sst-5")
-            username = "-".join(parts)
+        if cc:
+            if re.search(r"-country-[A-Za-z]{2}\b", username, re.IGNORECASE):
+                username = re.sub(
+                    r"-country-([A-Za-z]{2})\b",
+                    lambda m: f"-country-{cc.upper() if m.group(1).isupper() else cc.lower()}",
+                    username,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            elif re.search(r"_country_[A-Za-z]{2}\b", username, re.IGNORECASE):
+                username = re.sub(
+                    r"_country_([A-Za-z]{2})\b",
+                    lambda m: f"_country_{cc.upper() if m.group(1).isupper() else cc.lower()}",
+                    username,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            elif re.search(r"-region-[A-Za-z]{2}\b", username, re.IGNORECASE):
+                username = re.sub(
+                    r"-region-([A-Za-z]{2})\b",
+                    lambda m: f"-region-{cc.upper() if m.group(1).isupper() else cc.lower()}",
+                    username,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+            elif is_nice_or_9:
+                if re.search(r"-ssid-[A-Za-z0-9]+", username, re.IGNORECASE):
+                    username = re.sub(
+                        r"(-ssid-[A-Za-z0-9]+)",
+                        f"-country-{cc}\\1",
+                        username,
+                        count=1,
+                        flags=re.IGNORECASE,
+                    )
+                else:
+                    username = f"{username}-country-{cc}"
+
+        # Rotate session ID ONLY if provider natively uses -ssid- or is NiceProxy/9Proxy
+        rand_ssid = "".join(random.choices(string.ascii_letters + string.digits, k=10))
+        if re.search(r"-ssid-[A-Za-z0-9]+", username, re.IGNORECASE):
+            username = re.sub(
+                r"-ssid-[A-Za-z0-9]+",
+                f"-ssid-{rand_ssid}",
+                username,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+        elif is_nice_or_9:
+            username = f"{username}-ssid-{rand_ssid}-sst-5"
 
     return {
         "scheme": scheme,
@@ -1063,17 +1107,36 @@ def build_proxy_for_account(proxy_entry: Dict[str, str], uid: str, auto_country:
         "password": password,
         "country": cc or "auto",
         "expected_country": cc,
-        "is_geo_dynamic": bool(username and _is_geo_parameterized_proxy(host, username)),
+        "is_geo_dynamic": bool(raw_username and _is_geo_parameterized_proxy(host, raw_username)),
+        "raw_entry": dict(proxy_entry),
     }
 
 
 def _extract_geo_from_response(raw_text: str) -> Dict[str, str]:
-    """Extract IP and ISO-2 country short code from proxy IP-check response."""
+    """Extract IP and ISO-2 country short code from proxy IP-check response, rejecting HTML error pages."""
     info: Dict[str, str] = {"ip": "", "country": "", "raw": raw_text[:350]}
+    txt_strip = raw_text.lstrip()
+    txt_low = raw_text.lower()
+    if txt_strip.startswith("<") or any(
+        err in txt_low
+        for err in ("temporarily unavailable", "bad gateway", "proxy authentication", "access denied", "cloudflare")
+    ):
+        return info
+
+    def _valid_ip(val: str) -> str:
+        v = str(val or "").strip()
+        if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", v):
+            return v
+        if ":" in v and len(v) <= 45 and re.fullmatch(r"[0-9a-fA-F:]+", v):
+            return v
+        return ""
+
     try:
         data = json.loads(raw_text)
         if isinstance(data, dict):
-            ip_val = data.get("ip") or data.get("query") or data.get("ipAddress") or ""
+            if data.get("success") is False or str(data.get("status", "")).lower() == "fail":
+                return info
+            ip_val = _valid_ip(data.get("ip") or data.get("query") or data.get("ipAddress") or "")
             cc_val = (
                 data.get("country_code")
                 or data.get("countryCode")
@@ -1087,7 +1150,7 @@ def _extract_geo_from_response(raw_text: str) -> Dict[str, str]:
             cc_str = str(cc_val).strip().lower()
             if len(cc_str) > 2 and isinstance(data.get("country_code"), str):
                 cc_str = data["country_code"].strip().lower()
-            info["ip"] = str(ip_val).strip()
+            info["ip"] = ip_val
             info["country"] = cc_str[:2] if len(cc_str) == 2 else cc_str
     except Exception:
         ip_m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", raw_text)
@@ -1096,8 +1159,8 @@ def _extract_geo_from_response(raw_text: str) -> Dict[str, str]:
     return info
 
 
-def verify_proxy_geo(proxy_entry: Dict[str, str], timeout: int = 12) -> Tuple[bool, Dict[str, str]]:
-    """Verify proxy connectivity AND extract exit IP + country short code."""
+def verify_proxy_geo(proxy_entry: Dict[str, str], timeout: int = 10) -> Tuple[bool, Dict[str, str]]:
+    """Verify proxy connectivity AND extract verified exit IP + country short code."""
     scheme = proxy_entry.get("scheme", "http")
     host = proxy_entry["host"]
     port = proxy_entry["port"]
@@ -1111,8 +1174,9 @@ def verify_proxy_geo(proxy_entry: Dict[str, str], timeout: int = 12) -> Tuple[bo
         proxy_url = f"{scheme}://{host}:{port}"
 
     test_urls = (
-        "https://ip-info.9proxy.com",
         "https://ipwho.is/",
+        "https://ip-info.9proxy.com",
+        "http://ip-api.com/json/",
         "https://api.ipify.org?format=json",
     )
     last_err = "Proxy check failed"
@@ -1124,26 +1188,32 @@ def verify_proxy_geo(proxy_entry: Dict[str, str], timeout: int = 12) -> Tuple[bo
                     proxies={"http": proxy_url, "https": proxy_url},
                     timeout=timeout,
                 )
-                if resp.status_code == 200 and resp.text.strip():
-                    return True, _extract_geo_from_response(resp.text.strip())
+                txt = (resp.text or "").strip()
+                if resp.status_code == 200 and txt:
+                    geo = _extract_geo_from_response(txt)
+                    if geo.get("ip"):
+                        return True, geo
+                    last_err = txt[:140]
             else:
                 if scheme == "socks5":
-                    # urllib doesn't natively tunnel socks5 without PySocks; fallback error handled cleanly
                     raise RuntimeError("Install `requests[socks]` for SOCKS5 pre-check")
                 handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
                 opener = urllib.request.build_opener(handler)
                 with opener.open(target, timeout=timeout) as resp:
                     txt = resp.read().decode("utf-8", errors="replace").strip()
                     if txt:
-                        return True, _extract_geo_from_response(txt)
+                        geo = _extract_geo_from_response(txt)
+                        if geo.get("ip"):
+                            return True, geo
+                        last_err = txt[:140]
         except Exception as exc:
             last_err = str(exc)
             continue
     return False, {"ip": "", "country": "", "raw": last_err}
 
 
-def test_proxy_connection(proxy_entry: Dict[str, str], timeout: int = 12) -> Tuple[bool, str]:
-    """Verify proxy connectivity using 9proxy ip-info / ipwho.is / ipify endpoint."""
+def test_proxy_connection(proxy_entry: Dict[str, str], timeout: int = 10) -> Tuple[bool, str]:
+    """Verify proxy connectivity using ipwho.is / 9proxy / ip-api / ipify endpoint."""
     ok, geo = verify_proxy_geo(proxy_entry, timeout=timeout)
     if ok:
         parts = []
@@ -1602,6 +1672,7 @@ def run_facebook_login_batch(
     enable_2fa: bool = False,
     require_pw_change: bool = True,
     accept_series: str = "all",
+    proxy_pool_size: int = 1,
 ) -> None:
     ctrl = controller or LoginSessionController()
     ctrl.running = True
@@ -1818,24 +1889,45 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 expected_cc = (proxy_info.get("expected_country") or "").lower()
                 proxy_ok = False
                 geo_info: Dict[str, str] = {}
-                attempts = 3 if (proxy_resolver and proxy_info.get("is_geo_dynamic")) else 1
+                fallback_pair: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None
+                attempts = max(3, min(max(1, int(proxy_pool_size)) * 2, 18))
                 for attempt in range(attempts):
                     if attempt > 0 and proxy_resolver:
                         cand = proxy_resolver(uid)
                         if cand:
                             proxy_info = cand
                     notify(
-                        f"[{idx}/{total}] Checking proxy ({(proxy_info.get('country') or 'auto').upper()})..."
+                        f"[{idx}/{total}] Checking proxy {attempt + 1}/{attempts} ({(proxy_info.get('country') or 'auto').upper()})..."
                     )
-                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=12)
+                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=9)
+                    if not proxy_ok and isinstance(proxy_info.get("raw_entry"), dict):
+                        raw_e = dict(proxy_info["raw_entry"])
+                        if raw_e.get("username") != proxy_info.get("username"):
+                            raw_ok, raw_geo = verify_proxy_geo(raw_e, timeout=9)
+                            if raw_ok:
+                                proxy_ok = True
+                                geo_info = raw_geo
+                                proxy_info = {
+                                    **proxy_info,
+                                    "username": raw_e.get("username", ""),
+                                    "password": raw_e.get("password", ""),
+                                    "country": (raw_geo.get("country") or "auto"),
+                                }
                     if proxy_ok:
                         actual_cc = (geo_info.get("country") or "").lower()
-                        if expected_cc and actual_cc and actual_cc != expected_cc and attempt < attempts - 1:
-                            notify(
-                                f"[{idx}/{total}] Geo mismatch ({actual_cc.upper()} != {expected_cc.upper()}), rotating..."
-                            )
-                            continue
+                        if expected_cc and actual_cc and actual_cc != expected_cc:
+                            if fallback_pair is None:
+                                fallback_pair = (proxy_info, geo_info)
+                            if attempt < attempts - 1 and proxy_pool_size > 1:
+                                notify(
+                                    f"[{idx}/{total}] Geo mismatch ({actual_cc.upper()} != {expected_cc.upper()}), trying next proxy..."
+                                )
+                                continue
                         break
+
+                if (not proxy_ok or (expected_cc and (geo_info.get("country") or "").lower() != expected_cc)) and fallback_pair is not None:
+                    proxy_info, geo_info = fallback_pair
+                    proxy_ok = True
 
                 if not proxy_ok and proxy_mandatory:
                     err_reason = f"Proxy Failed: {geo_info.get('raw', 'Unreachable')[:80]}"
@@ -3019,9 +3111,12 @@ def admin_proxy_keyboard(cfg: Dict[str, Any]) -> Dict[str, Any]:
             ],
             [
                 {"text": _to_bold_ui(f"WARMUP : {warmup}S"), "callback_data": "adm_proxy_warmup"},
-                {"text": _to_bold_ui("CLEAR PROXY"), "callback_data": "adm_proxy_clear"},
+                {"text": _to_bold_ui("REMOVE DEAD"), "callback_data": "adm_proxy_prune"},
             ],
-            [{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}],
+            [
+                {"text": _to_bold_ui("CLEAR PROXY"), "callback_data": "adm_proxy_clear"},
+                {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+            ],
         ]
     }
 
@@ -4428,6 +4523,7 @@ class FBLoginTelegramBot:
                     enable_2fa=auto_2fa_val,
                     require_pw_change=req_pw_change,
                     accept_series=acc_series_filter,
+                    proxy_pool_size=len(proxies),
                 )
             finally:
                 final_text = (
@@ -5128,16 +5224,67 @@ class FBLoginTelegramBot:
                 if not proxies:
                     self.api.answer_callback_query(cq_id, "No proxy set", show_alert=True)
                     return
-                self.api.answer_callback_query(cq_id, "Testing proxy...")
-                sample = build_proxy_for_account(proxies[0], "+447559497000", auto_country=cfg.get("auto_country", True))
-                ok, info = test_proxy_connection(sample)
+                self.api.answer_callback_query(cq_id, f"Testing {len(proxies)} proxy...")
+
+                def _probe_one(item: Tuple[int, Dict[str, str]]) -> Tuple[int, Dict[str, str], bool, Dict[str, str]]:
+                    p_idx, entry = item
+                    ok, geo = verify_proxy_geo(entry, timeout=8)
+                    return p_idx, entry, ok, geo
+
+                results: List[Tuple[int, Dict[str, str], bool, Dict[str, str]]] = []
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(proxies))) as pool:
+                    results = list(pool.map(_probe_one, enumerate(proxies, start=1)))
+
+                live_cnt = sum(1 for _, _, ok, _ in results if ok)
+                dead_cnt = len(results) - live_cnt
+                lines = [
+                    f"<b>PROXY TEST: {live_cnt}/{len(results)} LIVE</b>\n━━━━━━━━━━━━━━",
+                ]
+                for p_idx, entry, ok, geo in results[:20]:
+                    hp = f"{entry.get('host', '')}:{entry.get('port', '')}"
+                    if ok:
+                        cc_lbl = (geo.get("country") or "AUTO").upper()
+                        ip_lbl = geo.get("ip") or "OK"
+                        lines.append(f"<b>[{p_idx}] OK</b> <code>{html.escape(hp)}</code> | <code>{html.escape(cc_lbl)} | {html.escape(ip_lbl)}</code>")
+                    else:
+                        err_short = str(geo.get("raw") or "Failed")
+                        if "407" in err_short:
+                            err_lbl = "407 Auth Failed"
+                        elif "401" in err_short:
+                            err_lbl = "401 Unauthorized"
+                        else:
+                            err_lbl = err_short[:45]
+                        lines.append(f"<b>[{p_idx}] FAIL</b> <code>{html.escape(hp)}</code> | <code>{html.escape(err_lbl)}</code>")
+                if len(results) > 20:
+                    lines.append(f"<b>+{len(results) - 20} more</b>")
+                kb_rows = []
+                if dead_cnt > 0:
+                    kb_rows.append([{"text": _to_bold_ui(f"REMOVE DEAD ({dead_cnt})"), "callback_data": "adm_proxy_prune"}])
+                kb_rows.append([{"text": _to_bold_ui("BACK"), "callback_data": "adm_proxy"}])
+                self.api.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": kb_rows})
+                return
+            if data == "adm_proxy_prune":
+                cfg = self.db.get_proxy_config()
+                proxies = cfg.get("proxies") or []
+                if not proxies:
+                    self.api.answer_callback_query(cq_id, "No proxy set", show_alert=True)
+                    return
+                self.api.answer_callback_query(cq_id, f"Cleaning dead proxies ({len(proxies)})...")
+
+                def _is_alive(entry: Dict[str, str]) -> bool:
+                    ok, _ = verify_proxy_geo(entry, timeout=8)
+                    return ok
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(proxies))) as pool:
+                    statuses = list(pool.map(_is_alive, proxies))
+                alive = [p for p, ok in zip(proxies, statuses) if ok]
+                removed = len(proxies) - len(alive)
+                self.db.set_proxies(alive)
                 self.api.send_message(
                     chat_id,
-                    f"<b>PROXY TEST: {'OK' if ok else 'FAILED'}</b>\n━━━━━━━━━━━━━━\n"
-                    f"<b>Server:</b> <code>{html.escape(sample['host'])}:{html.escape(sample['port'])}</code>\n"
-                    f"<b>Target CC:</b> <code>{html.escape(sample.get('country', 'auto').upper())}</code>\n"
-                    f"<code>{html.escape(info)}</code>",
+                    f"<b>DEAD PROXIES REMOVED</b>\n━━━━━━━━━━━━━━\n<b>Removed:</b> <code>{removed}</code> | <b>Active Kept:</b> <code>{len(alive)}</code>",
                 )
+                self._send_admin_proxy(chat_id)
                 return
             if data == "adm_users":
                 self.api.answer_callback_query(cq_id)
