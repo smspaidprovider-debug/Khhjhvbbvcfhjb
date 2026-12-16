@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import string
 import struct
 import sys
@@ -1416,6 +1417,248 @@ chrome.webRequest.onAuthRequired.addListener(
     return ext_dir
 
 
+class LocalProxyTunnel:
+    """Lightweight per-browser local HTTP proxy tunnel supporting upstream HTTP & SOCKS5 auth.
+
+    Avoids Chrome Manifest V2 proxy extension blocks in modern headless Chromium (v130+).
+    """
+
+    def __init__(self, host: str, port: str, username: str = "", password: str = "", scheme: str = "http") -> None:
+        self.upstream_host = host
+        self.upstream_port = int(port)
+        self.username = username or ""
+        self.password = password or ""
+        self.scheme = (scheme or "http").lower()
+        self._stop_event = threading.Event()
+        self._server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server_sock.bind(("127.0.0.1", 0))
+        self._server_sock.listen(64)
+        self._server_sock.settimeout(0.5)
+        self.port: int = self._server_sock.getsockname()[1]
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self._server_sock.close()
+        except Exception:
+            pass
+
+    def _auth_header_line(self) -> str:
+        if not self.username and not self.password:
+            return ""
+        tok = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+        return f"Proxy-Authorization: Basic {tok}\r\n"
+
+    def _connect_socks5(self, target_host: str, target_port: int) -> socket.socket:
+        try:
+            import socks as _pysocks
+            up = _pysocks.socksocket()
+            up.settimeout(18)
+            up.set_proxy(
+                _pysocks.SOCKS5,
+                self.upstream_host,
+                self.upstream_port,
+                rdns=True,
+                username=self.username or None,
+                password=self.password or None,
+            )
+            up.connect((target_host, int(target_port)))
+            return up
+        except ImportError:
+            pass
+
+        # Pure-socket RFC 1928 + RFC 1929 SOCKS5 client fallback
+        up = socket.create_connection((self.upstream_host, self.upstream_port), timeout=18)
+        methods = b"\x00\x02" if (self.username or self.password) else b"\x00"
+        up.sendall(bytes([0x05, len(methods)]) + methods)
+        resp = up.recv(2)
+        if len(resp) < 2 or resp[0] != 0x05:
+            up.close()
+            raise RuntimeError("Invalid SOCKS5 greeting")
+        if resp[1] == 0x02:
+            u_b = self.username.encode("utf-8")
+            p_b = self.password.encode("utf-8")
+            up.sendall(bytes([0x01, len(u_b)]) + u_b + bytes([len(p_b)]) + p_b)
+            auth_resp = up.recv(2)
+            if len(auth_resp) < 2 or auth_resp[1] != 0x00:
+                up.close()
+                raise RuntimeError("SOCKS5 authentication failed")
+        elif resp[1] != 0x00:
+            up.close()
+            raise RuntimeError("SOCKS5 auth method rejected")
+
+        h_b = target_host.encode("utf-8")
+        req = bytes([0x05, 0x01, 0x00, 0x03, len(h_b)]) + h_b + struct.pack(">H", int(target_port))
+        up.sendall(req)
+        reply = up.recv(4)
+        if len(reply) < 4 or reply[1] != 0x00:
+            up.close()
+            raise RuntimeError(f"SOCKS5 connect error: {reply[1] if len(reply) >= 2 else 'empty'}")
+        atyp = reply[3]
+        if atyp == 0x01:
+            up.recv(6)
+        elif atyp == 0x03:
+            alen = up.recv(1)[0]
+            up.recv(alen + 2)
+        elif atyp == 0x04:
+            up.recv(18)
+        return up
+
+    @staticmethod
+    def _relay(src: socket.socket, dst: socket.socket) -> None:
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except Exception:
+            pass
+        finally:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+
+    def _pipe(self, c_sock: socket.socket, u_sock: socket.socket) -> None:
+        t1 = threading.Thread(target=self._relay, args=(c_sock, u_sock), daemon=True)
+        t2 = threading.Thread(target=self._relay, args=(u_sock, c_sock), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+    def _accept_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                client_sock, _ = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(client_sock,), daemon=True).start()
+
+    def _handle_client(self, client_sock: socket.socket) -> None:
+        up_sock: Optional[socket.socket] = None
+        try:
+            client_sock.settimeout(25)
+            buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = client_sock.recv(8192)
+                if not chunk:
+                    return
+                buf += chunk
+            if b"\r\n\r\n" not in buf:
+                return
+            header_bytes, body_rest = buf.split(b"\r\n\r\n", 1)
+            header_text = header_bytes.decode("latin-1", errors="replace")
+            lines = header_text.split("\r\n")
+            if not lines:
+                return
+            parts = lines[0].split()
+            if len(parts) < 3:
+                return
+            method, target, proto = parts[0].upper(), parts[1], parts[2]
+
+            if method == "CONNECT":
+                if ":" in target:
+                    t_host, t_port_s = target.rsplit(":", 1)
+                    t_port = int(t_port_s) if t_port_s.isdigit() else 443
+                else:
+                    t_host, t_port = target, 443
+                t_host = t_host.strip("[]")
+
+                if self.scheme.startswith("socks"):
+                    up_sock = self._connect_socks5(t_host, t_port)
+                    client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                else:
+                    up_sock = socket.create_connection((self.upstream_host, self.upstream_port), timeout=20)
+                    connect_req = (
+                        f"CONNECT {t_host}:{t_port} HTTP/1.1\r\n"
+                        f"Host: {t_host}:{t_port}\r\n"
+                        f"{self._auth_header_line()}"
+                        "Proxy-Connection: Keep-Alive\r\n\r\n"
+                    ).encode("latin-1")
+                    up_sock.sendall(connect_req)
+                    up_buf = b""
+                    while b"\r\n\r\n" not in up_buf and len(up_buf) < 16384:
+                        ch = up_sock.recv(4096)
+                        if not ch:
+                            break
+                        up_buf += ch
+                    if b"\r\n\r\n" not in up_buf:
+                        client_sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                        return
+                    up_hdr, up_rest = up_buf.split(b"\r\n\r\n", 1)
+                    status_line = up_hdr.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+                    if " 200" not in status_line:
+                        client_sock.sendall(up_hdr + b"\r\n\r\n")
+                        return
+                    client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    if up_rest:
+                        client_sock.sendall(up_rest)
+
+                if body_rest:
+                    up_sock.sendall(body_rest)
+                self._pipe(client_sock, up_sock)
+                return
+
+            # Plain HTTP request forwarding
+            parsed_url = urllib.parse.urlsplit(target)
+            if self.scheme.startswith("socks"):
+                t_host = parsed_url.hostname or ""
+                t_port = parsed_url.port or 80
+                if not t_host:
+                    for hline in lines[1:]:
+                        if hline.lower().startswith("host:"):
+                            hv = hline.split(":", 1)[1].strip()
+                            t_host, _, tp = hv.partition(":")
+                            t_port = int(tp) if tp.isdigit() else 80
+                            break
+                up_sock = self._connect_socks5(t_host, t_port)
+                rel_path = parsed_url.path or "/"
+                if parsed_url.query:
+                    rel_path += f"?{parsed_url.query}"
+                req_line = f"{method} {rel_path} {proto}\r\n"
+                filtered_hdrs = [
+                    ln for ln in lines[1:]
+                    if not ln.lower().startswith(("proxy-connection:", "proxy-authorization:"))
+                ]
+                out_hdr = req_line + "\r\n".join(filtered_hdrs) + "\r\n\r\n"
+                up_sock.sendall(out_hdr.encode("latin-1") + body_rest)
+                self._pipe(client_sock, up_sock)
+            else:
+                up_sock = socket.create_connection((self.upstream_host, self.upstream_port), timeout=20)
+                filtered_hdrs = [
+                    ln for ln in lines[1:]
+                    if not ln.lower().startswith("proxy-authorization:")
+                ]
+                auth_ln = self._auth_header_line().rstrip("\r\n")
+                if auth_ln:
+                    filtered_hdrs.append(auth_ln)
+                out_hdr = lines[0] + "\r\n" + "\r\n".join(filtered_hdrs) + "\r\n\r\n"
+                up_sock.sendall(out_hdr.encode("latin-1") + body_rest)
+                self._pipe(client_sock, up_sock)
+        except Exception:
+            try:
+                client_sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            except Exception:
+                pass
+        finally:
+            try:
+                client_sock.close()
+            except Exception:
+                pass
+            if up_sock is not None:
+                try:
+                    up_sock.close()
+                except Exception:
+                    pass
+
+
 # ===========================================================================
 # 3. Multi-Format Credential Parser & 2FA TOTP Generator
 # ===========================================================================
@@ -2174,6 +2417,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
 
             ext_dir: Optional[str] = None
             profile_dir: Optional[str] = None
+            proxy_tunnel: Optional[LocalProxyTunnel] = None
             driver = None
             browser_slot_acquired = False
 
@@ -2252,10 +2496,15 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         break
                     try:
                         drv.get(s_url)
-                        for _ in range(6):
-                            time.sleep(0.25)
+                        for _ in range(16):
+                            time.sleep(0.3)
                             try:
-                                if drv.find_elements(By.CSS_SELECTOR, "input[type='password']") or extract_2fa_secret_from_driver(drv):
+                                if (
+                                    drv.find_elements(By.CSS_SELECTOR, "input[type='password']")
+                                    or extract_2fa_secret_from_driver(drv)
+                                    or ("accountscenter.facebook.com" in (drv.current_url or "").lower()
+                                        and drv.find_elements(By.XPATH, "//div[@role='button' or @role='link']"))
+                                ):
                                     break
                             except Exception:
                                 break
@@ -2431,8 +2680,12 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     options.add_argument("--headless=new")
                     options.add_argument("--window-size=1366,768")
                     options.add_argument("--disable-gpu")
+                    options.add_argument("--disable-software-rasterizer")
                 else:
                     options.add_argument("--start-maximized")
+
+                options.add_argument("--disable-extensions")
+                options.add_argument("--disable-features=TranslateUI")
 
                 if proxy_info:
                     p_scheme = proxy_info.get("scheme", "http")
@@ -2442,27 +2695,21 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     p_pass = proxy_info.get("password", "")
 
                     notify(f"[{idx}/{total}] Proxy ready: {proxy_label} ({proxy_warmup_seconds}s)...")
-                    if p_user:
-                        options.add_argument(
-                            "--disable-features=ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled,TranslateUI"
-                        )
-                        ext_dir = create_chrome_proxy_extension(p_host, p_port, p_user, p_pass, scheme=p_scheme)
-                        options.add_argument(f"--load-extension={ext_dir}")
+                    if p_user or p_scheme.startswith("socks"):
+                        proxy_tunnel = LocalProxyTunnel(p_host, p_port, p_user, p_pass, scheme=p_scheme)
+                        options.add_argument(f"--proxy-server=http://127.0.0.1:{proxy_tunnel.port}")
                     else:
-                        options.add_argument("--disable-features=TranslateUI")
                         options.add_argument(f"--proxy-server={p_scheme}://{p_host}:{p_port}")
-                else:
-                    options.add_argument("--disable-features=TranslateUI")
 
                 local_service = Service(resolved_driver_bin) if resolved_driver_bin else Service()
                 driver = webdriver.Chrome(service=local_service, options=options)
                 try:
-                    driver.set_page_load_timeout(18)
+                    driver.set_page_load_timeout(25)
                 except Exception:
                     pass
                 ctrl.set_driver(driver)
 
-                wait = WebDriverWait(driver, 12)
+                wait = WebDriverWait(driver, 15)
                 otp_submitted = False
                 otp_error_detail = ""
                 pwd_already_updated = False
@@ -2484,8 +2731,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
                             break
                         driver.get(r_url)
-                        if proxy_info and has_chrome_proxy_error(driver):
-                            raise RuntimeError("Chrome proxy tunnel/auth failed")
+                        if "chrome-error://" in (driver.current_url or "").lower() or (proxy_info and has_chrome_proxy_error(driver)):
+                            raise RuntimeError("Chrome proxy tunnel/network failed")
                         dismiss_cookie_banner(driver)
 
                         code_field = find_otp_field(driver)
@@ -2547,10 +2794,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
 
                             # Fast step-by-step recovery navigation (This is my account -> Try another way -> SMS/Code option -> Continue -> OTP input)
                             try_another_clicks = 0
-                            for _ in range(18):
+                            for _ in range(32):
                                 if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
                                     break
-                                time.sleep(0.3)
+                                time.sleep(0.35)
                                 dismiss_cookie_banner(driver)
                                 code_field = find_otp_field(driver, exclude_elements=(id_el,))
                                 if code_field is not None:
@@ -2583,6 +2830,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         for ab in driver.find_elements(By.XPATH, acc_xp):
                                             if ab and ab.is_displayed() and safe_click(drv=driver, el=ab):
                                                 step_acted = True
+                                                time.sleep(0.6)
                                                 break
                                         if step_acted:
                                             break
@@ -2591,7 +2839,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 if step_acted:
                                     continue
 
-                                # 2) Choose SMS / WhatsApp / OTP radio delivery option (check both attributes and label text)
+                                # 2) Choose SMS / WhatsApp / OTP radio delivery option (check attributes, label, and enclosing container text)
                                 radios = []
                                 try:
                                     radios = [
@@ -2604,7 +2852,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                             lbl_txt = ""
                                             try:
                                                 lbl_txt = driver.execute_script(
-                                                    "var el=arguments[0],c=el.closest('label')||el.parentElement;"
+                                                    "var el=arguments[0],c=el.closest('label,tr,li,div[role=\"listitem\"]')||(el.parentElement&&el.parentElement.parentElement)||el.parentElement;"
                                                     "return c?(c.innerText||''):'';",
                                                     r,
                                                 ) or ""
@@ -2624,7 +2872,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                             picked = next((r for r in radios if r.is_selected()), radios[0])
                                         if picked and not picked.is_selected():
                                             safe_click(driver, picked)
-                                            time.sleep(0.15)
+                                            time.sleep(0.2)
                                 except Exception:
                                     pass
 
@@ -2640,6 +2888,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                                 if tb and tb.is_displayed() and safe_click(driver, tb):
                                                     try_another_clicks += 1
                                                     step_acted = True
+                                                    time.sleep(0.6)
                                                     break
                                             if step_acted:
                                                 break
@@ -2661,6 +2910,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         for cb in driver.find_elements(By.XPATH, cont_xp):
                                             if cb and cb.is_displayed() and safe_click(driver, cb):
                                                 step_acted = True
+                                                time.sleep(0.65)
                                                 break
                                         if step_acted:
                                             break
@@ -2687,10 +2937,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             otp_submitted = True
 
                             # Fast poll post-OTP steps: error, keep logged in, or Choose New Password
-                            for _ in range(15):
+                            for _ in range(30):
                                 if ctrl.stop_event.is_set() or not is_browser_open(driver):
                                     break
-                                time.sleep(0.35)
+                                time.sleep(0.4)
                                 try:
                                     cur_post_url = (driver.current_url or "").lower()
                                     pg_post = (driver.page_source or "").lower()
@@ -2726,8 +2976,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                             set_input_value(driver, npi, target_password)
                                         time.sleep(0.25)
                                         click_continue_or_enter(driver, new_pw_inputs[0])
-                                        for _ in range(10):
-                                            time.sleep(0.3)
+                                        for _ in range(15):
+                                            time.sleep(0.35)
                                             try:
                                                 if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
                                                     has_c_user = True
@@ -2762,7 +3012,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         if pb and pb.is_displayed() and find_otp_field(driver) is None:
                                             if safe_click(driver, pb):
                                                 clicked_next = True
-                                                time.sleep(1.0)
+                                                time.sleep(0.9)
                                                 break
                                     if clicked_next:
                                         break
@@ -2781,8 +3031,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 else:
                     notify(f"[{idx}/{total}] Opening Facebook for {uid} [{proxy_label}]...")
                     driver.get("https://www.facebook.com/login")
-                    if proxy_info and has_chrome_proxy_error(driver):
-                        raise RuntimeError("Chrome proxy tunnel/auth failed")
+                    if "chrome-error://" in (driver.current_url or "").lower() or (proxy_info and has_chrome_proxy_error(driver)):
+                        raise RuntimeError("Chrome proxy tunnel/network failed")
                     dismiss_cookie_banner(driver)
 
                     email_locators = [
@@ -2790,6 +3040,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         (By.ID, "email"),
                         (By.NAME, "email"),
                         (By.CSS_SELECTOR, "input[name='email']"),
+                        (By.CSS_SELECTOR, "input[autocomplete='username']"),
+                        (By.CSS_SELECTOR, "input[placeholder*='Email' i], input[placeholder*='Mobile' i]"),
                         (By.XPATH, "//input[@name='email']"),
                     ]
                     pass_locators = [
@@ -2797,6 +3049,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         (By.ID, "pass"),
                         (By.NAME, "pass"),
                         (By.CSS_SELECTOR, "input[name='pass']"),
+                        (By.CSS_SELECTOR, "input[autocomplete='current-password']"),
+                        (By.CSS_SELECTOR, "input[type='password']"),
                         (By.XPATH, "//input[@name='pass']"),
                     ]
 
@@ -2818,34 +3072,46 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         for el in driver.find_elements(
                             By.XPATH, "//*[@id='login_form']/div/div[1]/div/div[3]/div/div/div"
                         ):
-                            if safe_click(driver, el):
+                            if el and el.is_displayed() and safe_click(driver, el):
                                 clicked = True
                                 break
 
                         if not clicked:
                             candidates = []
+                            candidates.extend(driver.find_elements(By.ID, "loginbutton"))
                             candidates.extend(driver.find_elements(By.NAME, "login"))
-                            candidates.extend(driver.find_elements(By.CSS_SELECTOR, "button[type='submit']"))
-                            candidates.extend(driver.find_elements(By.TAG_NAME, "button"))
+                            candidates.extend(driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], input[type='submit']"))
+                            candidates.extend(
+                                driver.find_elements(
+                                    By.XPATH,
+                                    "//div[@role='button' and (contains(translate(@aria-label, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'log in') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'log in'))]",
+                                )
+                            )
+                            candidates.extend(
+                                driver.find_elements(
+                                    By.XPATH,
+                                    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'log in')]",
+                                )
+                            )
                             candidates.extend(
                                 driver.find_elements(
                                     By.XPATH,
                                     "//span[contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'log in')]",
                                 )
                             )
-                            candidates.extend(
-                                driver.find_elements(
-                                    By.XPATH,
-                                    "//div[contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz'), 'log in')]",
-                                )
-                            )
                             for b in candidates:
-                                if b is not None and safe_click(driver, b):
+                                if b is not None and b.is_displayed() and safe_click(driver, b):
                                     clicked = True
                                     break
                     except Exception:
                         pass
 
+                    if not clicked:
+                        try:
+                            pwd_el.send_keys(Keys.ENTER)
+                            clicked = True
+                        except Exception:
+                            pass
                     if not clicked:
                         try:
                             driver.execute_script("var f = document.querySelector('form'); if(f) f.submit();")
@@ -2856,13 +3122,13 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     if auth_token:
                         notify(f"[{idx}/{total}] Waiting for 2FA/OTP...")
                         code_field = None
-                        for _ in range(20):
+                        for _ in range(28):
                             if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
                                 break
                             code_field = find_otp_field(driver, exclude_elements=(email_el, pwd_el))
                             if code_field is not None:
                                 break
-                            time.sleep(0.5)
+                            time.sleep(0.4)
 
                         if code_field is None:
                             notify(f"[{idx}/{total}] 2FA field not found ({uid})")
@@ -2875,11 +3141,14 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 set_input_value(driver, code_field, totp_code)
                                 time.sleep(0.3)
                                 click_continue_or_enter(driver, code_field)
-                                for _ in range(8):
-                                    time.sleep(0.25)
+                                for _ in range(24):
+                                    time.sleep(0.35)
                                     try:
                                         if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
                                             has_c_user = True
+                                            break
+                                        cur_2 = (driver.current_url or "").lower()
+                                        if "remember_browser" in cur_2 or ("two_step" not in cur_2 and "checkpoint" not in cur_2):
                                             break
                                     except Exception:
                                         pass
@@ -2900,13 +3169,14 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 except Exception:
                                     pass
                     else:
-                        for _ in range(10):
+                        for _ in range(44):
                             time.sleep(0.25)
                             try:
                                 if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
                                     has_c_user = True
                                     break
-                                if "/login" not in (driver.current_url or "").lower():
+                                cur_u_now = (driver.current_url or "").lower()
+                                if cur_u_now and "/login" not in cur_u_now:
                                     break
                                 errs_el = driver.find_elements(By.CSS_SELECTOR, "#error_box, div[data-testid='royal_login_error']")
                                 if any(e.is_displayed() for e in errs_el):
@@ -2943,15 +3213,22 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         except Exception:
                             pass
 
+                    is_network_err = cur_url.startswith("chrome-error://") or not pg_src_low.strip()
                     is_checkpoint = (
                         "checkpoint" in cur_url
                         or "suspended" in cur_url
                         or "account has been disabled" in pg_src_low
                         or "account has been suspended" in pg_src_low
                     )
+                    is_two_factor_prompt = (
+                        any(k in cur_url for k in ("two_step", "two_factor", "approvals"))
+                        or any(k in pg_src_low for k in ("enter login code", "two-factor authentication required", "check your notifications on another device"))
+                    )
                     still_on_login = "/login" in cur_url and "two_step" not in cur_url and "checkpoint" not in cur_url
 
-                    if is_otp_recovery:
+                    if is_network_err and not has_c_user:
+                        outcome_detail = "Proxy / Network Connection Failed"
+                    elif is_otp_recovery:
                         if otp_error_detail:
                             outcome_detail = otp_error_detail
                         elif is_checkpoint and not has_c_user:
@@ -2964,6 +3241,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     else:
                         if is_checkpoint and not has_c_user:
                             outcome_detail = "Account Checkpoint / Suspended"
+                        elif is_two_factor_prompt and not has_c_user and not otp_submitted:
+                            outcome_detail = "2FA / Approval Required"
                         elif not has_login_err and (has_c_user or not still_on_login or otp_submitted):
                             login_ok = True
                             outcome_detail = "Login Success"
@@ -2989,10 +3268,14 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 break
                             try:
                                 driver.get(ch_url)
-                                for _ in range(6):
-                                    time.sleep(0.25)
+                                for _ in range(16):
+                                    time.sleep(0.3)
                                     try:
-                                        if driver.find_elements(By.CSS_SELECTOR, "input[type='password']"):
+                                        if (
+                                            driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
+                                            or ("accountscenter.facebook.com" in (driver.current_url or "").lower()
+                                                and driver.find_elements(By.XPATH, "//div[@role='button' or @role='link']"))
+                                        ):
                                             break
                                     except Exception:
                                         break
@@ -3077,6 +3360,13 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                     if submitted_pw:
                                         break
 
+                                if not submitted_pw and new_pwd_els:
+                                    try:
+                                        new_pwd_els[-1].send_keys(Keys.ENTER)
+                                        submitted_pw = True
+                                    except Exception:
+                                        pass
+
                                 if submitted_pw:
                                     err_found = False
                                     confirmed = False
@@ -3129,7 +3419,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 continue
 
                     if not pwd_change_success:
-                        if require_pw_change:
+                        if require_pw_change and not (is_otp_recovery and has_c_user and not pw):
                             login_ok = False
                             outcome_detail = "Password Change Unsupported - Rejected"
                             notify(f"[{idx}/{total}] REJECTED: Password change unavailable ({uid})")
@@ -3262,6 +3552,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     except Exception:
                         pass
                     ctrl.unregister_driver(driver)
+                if proxy_tunnel is not None:
+                    proxy_tunnel.stop()
                 if ext_dir:
                     shutil.rmtree(ext_dir, ignore_errors=True)
                 if profile_dir:
