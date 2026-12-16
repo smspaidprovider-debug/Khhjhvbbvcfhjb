@@ -19,6 +19,7 @@ import os
 import random
 import re
 import shutil
+import signal
 import socket
 import string
 import struct
@@ -3763,6 +3764,20 @@ class TelegramAPI:
             payload["offset"] = offset
         return self._post_json("getUpdates", payload, timeout=timeout + 10) or []
 
+    def set_webhook(self, url: str, secret_token: str = "", drop_pending_updates: bool = False) -> bool:
+        payload: Dict[str, Any] = {
+            "url": url,
+            "allowed_updates": ["message", "callback_query"],
+            "drop_pending_updates": drop_pending_updates,
+            "max_connections": 40,
+        }
+        if secret_token:
+            payload["secret_token"] = secret_token
+        return bool(self._post_json("setWebhook", payload, timeout=15))
+
+    def delete_webhook(self, drop_pending_updates: bool = False) -> bool:
+        return bool(self._post_json("deleteWebhook", {"drop_pending_updates": drop_pending_updates}, timeout=15))
+
     def send_message(
         self,
         chat_id: int,
@@ -6956,7 +6971,10 @@ class FBLoginTelegramBot:
         return next_offset, processed
 
     @staticmethod
-    def _start_health_server() -> None:
+    def _start_health_server(
+        on_webhook_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+        webhook_secret: str = "",
+    ) -> None:
         port_raw = os.environ.get("PORT", "").strip()
         if not port_raw and os.environ.get("RENDER"):
             port_raw = "10000"
@@ -6974,6 +6992,30 @@ class FBLoginTelegramBot:
             def do_HEAD(self) -> None:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path.split("?")[0].rstrip("/") == "/tg-webhook" and on_webhook_update is not None:
+                    if webhook_secret:
+                        hdr_sec = (self.headers.get("X-Telegram-Bot-Api-Secret-Token") or "").strip()
+                        if not hmac.compare_digest(hdr_sec, webhook_secret):
+                            self.send_response(403)
+                            self.end_headers()
+                            return
+                    try:
+                        clen = int(self.headers.get("Content-Length", "0") or 0)
+                        raw_body = self.rfile.read(min(max(0, clen), 2 * 1024 * 1024))
+                        upd = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(upd, dict):
+                            on_webhook_update(upd)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+                    return
+                self.send_response(404)
                 self.end_headers()
 
             def log_message(self, format: str, *args: Any) -> None:
@@ -7003,26 +7045,41 @@ class FBLoginTelegramBot:
         print(f"[TelegramBot] Render keepalive active -> {health_url}", flush=True)
 
     def run_forever(self) -> None:
-        self._start_health_server()
         stop_bg = threading.Event()
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            print(f"[TelegramBot] Received signal {signum}, shutting down cleanly...", flush=True)
+            stop_bg.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _handle_signal)
+            except Exception:
+                pass
+
+        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "64")))
+        webhook_secret = hashlib.sha256(self.api.token.encode("utf-8")).hexdigest()[:32]
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+
+        self._start_health_server(
+            on_webhook_update=lambda upd: pool.submit(self._dispatch_update, upd),
+            webhook_secret=webhook_secret,
+        )
         self._start_render_keepalive(stop_bg)
 
         username = "unknown"
-        while True:
+        while not stop_bg.is_set():
             try:
                 me = self.api.get_me()
                 username = me.get("username", "unknown")
                 break
             except Exception as exc:
                 print(f"[TelegramBot] Waiting for Telegram API ({exc})...", flush=True)
-                time.sleep(5)
+                stop_bg.wait(5)
 
-        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "64")))
-        print(
-            f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...",
-            flush=True,
-        )
-        offset: Optional[int] = None
+        if stop_bg.is_set():
+            pool.shutdown(wait=False)
+            return
 
         def due_watcher() -> None:
             while not stop_bg.is_set():
@@ -7033,19 +7090,54 @@ class FBLoginTelegramBot:
                 stop_bg.wait(60)
 
         threading.Thread(target=due_watcher, daemon=True).start()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+
+        ext_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        use_webhook = False
+        if ext_url.startswith("https://"):
+            wh_url = f"{ext_url}/tg-webhook"
             try:
-                while True:
+                if self.api.set_webhook(wh_url, secret_token=webhook_secret, drop_pending_updates=False):
+                    use_webhook = True
+                    print(
+                        f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Webhook -> {wh_url}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[TelegramBot] Webhook setup skipped ({exc}), falling back to polling.", flush=True)
+
+        if not use_webhook:
+            try:
+                self.api.delete_webhook(drop_pending_updates=False)
+            except Exception:
+                pass
+            print(
+                f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...",
+                flush=True,
+            )
+
+        offset: Optional[int] = None
+        try:
+            if use_webhook:
+                while not stop_bg.is_set():
+                    stop_bg.wait(5)
+            else:
+                while not stop_bg.is_set():
                     try:
                         offset, _ = self.run_once(timeout=25, offset=offset, executor=pool)
                     except KeyboardInterrupt:
                         print("\n[TelegramBot] Stopped by user.", flush=True)
                         break
                     except Exception as exc:
-                        print(f"[TelegramBot] Polling error: {exc}", flush=True)
-                        time.sleep(3)
-            finally:
-                stop_bg.set()
+                        err_txt = str(exc)
+                        if "conflict" in err_txt.lower():
+                            print("[TelegramBot] Polling conflict detected; waiting for other instance to exit...", flush=True)
+                            stop_bg.wait(5)
+                        else:
+                            print(f"[TelegramBot] Polling error: {err_txt}", flush=True)
+                            stop_bg.wait(3)
+        finally:
+            stop_bg.set()
+            pool.shutdown(wait=False)
 
 
 def _load_dotenv_files() -> None:
