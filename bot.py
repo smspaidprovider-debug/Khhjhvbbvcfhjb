@@ -42,7 +42,7 @@ except ImportError:
 
 DEFAULT_ADMIN_IDS = {7831629041}
 DATA_FILE = Path(__file__).resolve().parent / "bot_data.json"
-MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "10")))
+MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "15")))
 _BROWSER_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_BROWSERS)
 
 
@@ -89,7 +89,7 @@ class BotDatabase:
                 "enabled": True,
                 "mandatory": True,
                 "auto_country": True,
-                "warmup_seconds": 7,
+                "warmup_seconds": 5,
                 "proxies": [],  # list of {"host": ..., "port": ..., "username": ..., "password": ...}
                 "rr_index": 0,
             },
@@ -1747,12 +1747,62 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
             except Exception:
                 return False
 
+        def safe_click(drv, el) -> bool:
+            if el is None:
+                return False
+            try:
+                el.click()
+                return True
+            except Exception:
+                try:
+                    drv.execute_script("arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", el)
+                    return True
+                except Exception:
+                    try:
+                        el.find_element(By.XPATH, "..").click()
+                        return True
+                    except Exception:
+                        return False
+
+        def dismiss_cookie_banner(drv) -> None:
+            for xp in (
+                "//button[@data-cookiebanner='accept_button']",
+                "//button[@data-testid='cookie-policy-manage-dialog-accept-button']",
+                "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'allow all cookies')]",
+                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'allow all cookies') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'accept all')]",
+            ):
+                try:
+                    for b in drv.find_elements(By.XPATH, xp):
+                        if b and b.is_displayed():
+                            if safe_click(drv, b):
+                                time.sleep(0.3)
+                                return
+                except Exception:
+                    continue
+
+        def has_chrome_proxy_error(drv) -> bool:
+            try:
+                src = drv.page_source or ""
+            except Exception:
+                return False
+            return any(
+                err in src
+                for err in (
+                    "ERR_PROXY_CONNECTION_FAILED",
+                    "ERR_TUNNEL_CONNECTION_FAILED",
+                    "ERR_PROXY_AUTH_UNSUPPORTED",
+                    "ERR_INVALID_AUTH_CREDENTIALS",
+                    "ERR_NO_SUPPORTED_PROXIES",
+                )
+            )
+
         def find_first_clickable(driver, wait, locators):
             for by, val in locators:
                 try:
                     els = driver.find_elements(by, val)
-                    if els and els[0].is_displayed():
-                        return els[0]
+                    for el in els:
+                        if el and el.is_displayed():
+                            return el
                 except Exception:
                     pass
             for by, val in locators:
@@ -1780,7 +1830,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         if el and el.is_displayed() and el not in exclude_elements:
                             name_attr = (el.get_attribute("name") or "").lower()
                             id_attr = (el.get_attribute("id") or "").lower()
-                            if name_attr in ("email", "pass") or id_attr in ("email", "pass"):
+                            if name_attr in ("email", "pass") or id_attr in ("email", "pass", "identify_email"):
                                 continue
                             return el
                 except Exception:
@@ -1795,7 +1845,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     try:
                         for el in driver.find_elements(By.XPATH, xpath):
                             if el and el.is_displayed() and el not in exclude_elements:
-                                if (el.get_attribute("name") or "").lower() not in ("email", "pass"):
+                                name_attr = (el.get_attribute("name") or "").lower()
+                                id_attr = (el.get_attribute("id") or "").lower()
+                                if name_attr not in ("email", "pass") and id_attr not in ("email", "pass", "identify_email"):
                                     return el
                     except Exception:
                         continue
@@ -1804,7 +1856,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
         def click_continue_or_enter(driver, code_field) -> None:
             continue_btn_xpaths = [
                 "//*[@id='mount_0_0_PE']/div/div[1]/div/div[2]/div/div/div[1]/div[1]/div/div/div[1]/div/div/div/div[1]/div/div/div[3]/div/div[1]/div/div/div/div[1]/div/span/span",
+                "//button[@name='reset_action']",
+                "//button[@name='btn_continue']",
                 "//button[@type='submit']",
+                "//input[@type='submit']",
                 "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
                 "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
                 "//span[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
@@ -1816,29 +1871,19 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     for btn in driver.find_elements(By.XPATH, xpath):
                         if not btn.is_displayed():
                             continue
-                        try:
-                            btn.click()
+                        if safe_click(driver, btn):
                             clicked = True
                             break
-                        except Exception:
-                            try:
-                                driver.execute_script("arguments[0].click();", btn)
-                                clicked = True
-                                break
-                            except Exception:
-                                try:
-                                    btn.find_element(By.XPATH, "..").click()
-                                    clicked = True
-                                    break
-                                except Exception:
-                                    continue
                     if clicked:
                         break
                 except Exception:
                     continue
-            if not clicked:
-                code_field.send_keys(Keys.ENTER)
-                time.sleep(1)
+            if not clicked and code_field is not None:
+                try:
+                    code_field.send_keys(Keys.ENTER)
+                except Exception:
+                    pass
+                time.sleep(0.5)
 
         total = len(accounts)
         driver_bin = ""
@@ -1871,6 +1916,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
             direct_otp = acc.get("otp", "")
             fmt = acc.get("format", "auto")
             ctrl.current_uid = uid
+            is_otp_recovery = (fmt == "number:otp") or (not pw and bool(direct_otp))
 
             proxy_info = proxy_resolver(uid) if proxy_resolver else None
             if proxy_mandatory and not proxy_info:
@@ -1899,11 +1945,11 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     notify(
                         f"[{idx}/{total}] Checking proxy {attempt + 1}/{attempts} ({(proxy_info.get('country') or 'auto').upper()})..."
                     )
-                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=9)
+                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=7)
                     if not proxy_ok and isinstance(proxy_info.get("raw_entry"), dict):
                         raw_e = dict(proxy_info["raw_entry"])
                         if raw_e.get("username") != proxy_info.get("username"):
-                            raw_ok, raw_geo = verify_proxy_geo(raw_e, timeout=9)
+                            raw_ok, raw_geo = verify_proxy_geo(raw_e, timeout=7)
                             if raw_ok:
                                 proxy_ok = True
                                 geo_info = raw_geo
@@ -2031,7 +2077,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         break
                     try:
                         drv.get(s_url)
-                        time.sleep(2.5)
+                        time.sleep(1.8)
 
                         # Select Facebook profile in Accounts Center if prompted
                         if "accountscenter.facebook.com" in (drv.current_url or "").lower():
@@ -2041,11 +2087,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 ):
                                     ptxt = (prof_btn.text or "").strip().lower()
                                     if ptxt and "two-factor" not in ptxt and "learn more" not in ptxt and "back" not in ptxt:
-                                        try:
-                                            prof_btn.click()
-                                        except Exception:
-                                            drv.execute_script("arguments[0].click();", prof_btn)
-                                        time.sleep(2.0)
+                                        safe_click(drv, prof_btn)
+                                        time.sleep(1.5)
                                         break
                             except Exception:
                                 pass
@@ -2058,9 +2101,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             ]
                             if vis_pw and current_pw_val:
                                 set_input_value(drv, vis_pw[0], current_pw_val)
-                                time.sleep(0.5)
+                                time.sleep(0.4)
                                 click_continue_or_enter(drv, vis_pw[0])
-                                time.sleep(2.5)
+                                time.sleep(1.8)
                             else:
                                 break
 
@@ -2072,20 +2115,11 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         ):
                             clicked_opt = False
                             for oel in drv.find_elements(By.XPATH, opt_xp):
-                                if oel and oel.is_displayed():
-                                    try:
-                                        oel.click()
-                                        clicked_opt = True
-                                        break
-                                    except Exception:
-                                        try:
-                                            drv.execute_script("arguments[0].click();", oel)
-                                            clicked_opt = True
-                                            break
-                                        except Exception:
-                                            continue
+                                if oel and oel.is_displayed() and safe_click(drv, oel):
+                                    clicked_opt = True
+                                    break
                             if clicked_opt:
-                                time.sleep(1.5)
+                                time.sleep(1.0)
                                 break
 
                         # Click Next / Continue / Use Authentication App button if key isn't visible yet
@@ -2097,11 +2131,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             ):
                                 for bel in drv.find_elements(By.XPATH, nxt_xp):
                                     if bel and bel.is_displayed():
-                                        try:
-                                            bel.click()
-                                        except Exception:
-                                            drv.execute_script("arguments[0].click();", bel)
-                                        time.sleep(2.5)
+                                        safe_click(drv, bel)
+                                        time.sleep(1.8)
                                         secret_found = extract_2fa_secret_from_driver(drv)
                                         if secret_found:
                                             break
@@ -2120,11 +2151,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             ):
                                 for bel in drv.find_elements(By.XPATH, nxt_xp):
                                     if bel and bel.is_displayed():
-                                        try:
-                                            bel.click()
-                                        except Exception:
-                                            drv.execute_script("arguments[0].click();", bel)
-                                        time.sleep(2.0)
+                                        safe_click(drv, bel)
+                                        time.sleep(1.5)
                                         otp_box = find_otp_field(drv)
                                         if otp_box is not None:
                                             break
@@ -2136,9 +2164,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
 
                         totp_now = generate_otp(secret_found)
                         set_input_value(drv, otp_box, totp_now)
-                        time.sleep(0.6)
+                        time.sleep(0.4)
                         click_continue_or_enter(drv, otp_box)
-                        time.sleep(3.0)
+                        time.sleep(2.0)
 
                         # Click final "Done" button if displayed
                         for done_xp in (
@@ -2147,11 +2175,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         ):
                             for del_btn in drv.find_elements(By.XPATH, done_xp):
                                 if del_btn and del_btn.is_displayed():
-                                    try:
-                                        del_btn.click()
-                                    except Exception:
-                                        drv.execute_script("arguments[0].click();", del_btn)
-                                    time.sleep(1.5)
+                                    safe_click(drv, del_btn)
+                                    time.sleep(1.0)
                                     break
 
                         page_after = (drv.page_source or "").lower()
@@ -2174,6 +2199,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 browser_slot_acquired = True
                 profile_dir = tempfile.mkdtemp(prefix="fb_chrome_prof_")
                 options = webdriver.ChromeOptions()
+                try:
+                    options.page_load_strategy = "eager"
+                except Exception:
+                    pass
                 for cand_chrome in (
                     os.environ.get("CHROME_BIN", "").strip(),
                     shutil.which("chromium") or "",
@@ -2189,8 +2218,14 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 options.add_argument("--no-first-run")
                 options.add_argument("--no-default-browser-check")
                 options.add_argument("--disable-application-cache")
+                options.add_argument("--disable-background-networking")
+                options.add_argument("--disable-sync")
+                options.add_argument("--disable-default-apps")
+                options.add_argument("--disable-notifications")
+                options.add_argument("--mute-audio")
                 options.add_argument("--no-sandbox")
                 options.add_argument("--disable-dev-shm-usage")
+                options.add_argument("--disable-blink-features=AutomationControlled")
                 try:
                     options.add_experimental_option("excludeSwitches", ["enable-logging"])
                 except Exception:
@@ -2212,7 +2247,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     p_user = proxy_info.get("username", "")
                     p_pass = proxy_info.get("password", "")
 
-                    notify(f"[{idx}/{total}] Connecting proxy {proxy_label} ({proxy_warmup_seconds}s)...")
+                    notify(f"[{idx}/{total}] Proxy ready: {proxy_label} ({proxy_warmup_seconds}s)...")
                     if p_user:
                         options.add_argument(
                             "--disable-features=ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled"
@@ -2223,111 +2258,310 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         options.add_argument(f"--proxy-server={p_scheme}://{p_host}:{p_port}")
 
                 driver = webdriver.Chrome(service=service, options=options)
+                try:
+                    driver.set_page_load_timeout(18)
+                except Exception:
+                    pass
                 ctrl.set_driver(driver)
 
-                if proxy_info:
-                    # Verify and warm up proxy inside Chrome for 5-10 seconds before FB login
-                    try:
-                        driver.get("https://ip-info.9proxy.com")
-                        page_txt = (driver.page_source or "")
-                        if any(
-                            err in page_txt
-                            for err in (
-                                "ERR_PROXY_CONNECTION_FAILED",
-                                "ERR_TUNNEL_CONNECTION_FAILED",
-                                "ERR_PROXY_AUTH_UNSUPPORTED",
-                                "ERR_INVALID_AUTH_CREDENTIALS",
-                                "ERR_NO_SUPPORTED_PROXIES",
-                            )
-                        ):
-                            raise RuntimeError("Chrome proxy tunnel/auth failed")
-                    except RuntimeError:
-                        raise
-                    except Exception:
-                        pass
-                    if proxy_warmup_seconds > 0:
-                        notify(f"[{idx}/{total}] Warming proxy {proxy_label} ({proxy_warmup_seconds}s)...")
-                        if not sleep_interruptible(proxy_warmup_seconds):
-                            continue
-
-                notify(f"[{idx}/{total}] Opening Facebook for {uid} [{proxy_label}]...")
-                driver.get("https://www.facebook.com/login")
-
-                wait = WebDriverWait(driver, 30)
-                email_locators = [
-                    (By.XPATH, "//*[@id='_R_1h6kqsqppb6amH1_']"),
-                    (By.ID, "email"),
-                    (By.NAME, "email"),
-                    (By.CSS_SELECTOR, "input[name='email']"),
-                    (By.XPATH, "//input[@name='email']"),
-                ]
-                pass_locators = [
-                    (By.XPATH, "//*[@id='_R_1hmkqsqppb6amH1_']"),
-                    (By.ID, "pass"),
-                    (By.NAME, "pass"),
-                    (By.CSS_SELECTOR, "input[name='pass']"),
-                    (By.XPATH, "//input[@name='pass']"),
-                ]
-
-                email_el = find_first_clickable(driver, wait, email_locators)
-                if email_el is None:
-                    raise RuntimeError("Could not locate email/number input")
-
-                set_input_value(driver, email_el, uid)
-                time.sleep(0.2)
-
+                wait = WebDriverWait(driver, 12)
                 otp_submitted = False
-                if fmt == "number:otp" or (not pw and direct_otp):
+                otp_error_detail = ""
+                pwd_already_updated = False
+                final_password = pw
+                pw_changed = False
+                has_c_user = False
+
+                if is_otp_recovery:
                     otp_to_fill = direct_otp
-                    notify(f"[{idx}/{total}] Filled {uid}. Waiting for OTP ({otp_to_fill})...")
+                    notify(f"[{idx}/{total}] Opening FB Recovery for {uid} [{proxy_label}]...")
+                    recover_urls = (
+                        "https://www.facebook.com/login/identify/?ctx=recover&ars=facebook_login&from_login_screen=0",
+                        "https://m.facebook.com/login/identify/?ctx=recover",
+                    )
                     code_field = None
-                    for _ in range(120):
+                    account_missing = False
+
+                    for r_url in recover_urls:
                         if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
                             break
-                        code_field = find_otp_field(driver, exclude_elements=(email_el,))
+                        driver.get(r_url)
+                        if proxy_info and has_chrome_proxy_error(driver):
+                            raise RuntimeError("Chrome proxy tunnel/auth failed")
+                        dismiss_cookie_banner(driver)
+
+                        code_field = find_otp_field(driver)
                         if code_field is not None:
                             break
-                        time.sleep(1)
 
-                    if code_field is not None and not ctrl.stop_event.is_set():
-                        # Mandatory 5-10s proxy stabilization before confirming OTP
-                        pre_otp_wait = max(5, min(10, int(proxy_warmup_seconds)))
+                        identify_locators = [
+                            (By.ID, "identify_email"),
+                            (By.CSS_SELECTOR, "input[name='email']"),
+                            (By.CSS_SELECTOR, "input[type='tel']"),
+                            (By.CSS_SELECTOR, "input[placeholder*='Mobile number' i]"),
+                            (By.CSS_SELECTOR, "input[placeholder*='email' i]"),
+                            (By.CSS_SELECTOR, "input[type='text']"),
+                        ]
+                        id_el = find_first_clickable(driver, wait, identify_locators)
+                        if id_el is None:
+                            continue
+
+                        set_input_value(driver, id_el, uid)
+                        time.sleep(0.15)
+                        notify(f"[{idx}/{total}] Searching FB account for {uid}...")
+                        search_clicked = False
+                        for s_by, s_val in (
+                            (By.ID, "did_submit"),
+                            (By.NAME, "did_submit"),
+                            (By.CSS_SELECTOR, "button[type='submit']"),
+                            (By.CSS_SELECTOR, "input[type='submit']"),
+                            (By.XPATH, "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'search')]"),
+                        ):
+                            try:
+                                for sb in driver.find_elements(s_by, s_val):
+                                    if sb and sb.is_displayed() and safe_click(driver, sb):
+                                        search_clicked = True
+                                        break
+                                if search_clicked:
+                                    break
+                            except Exception:
+                                continue
+                        if not search_clicked:
+                            try:
+                                id_el.send_keys(Keys.ENTER)
+                            except Exception:
+                                pass
+
+                        # Fast step-by-step recovery navigation (This is my account -> SMS/Code option -> Continue -> OTP input)
+                        for _ in range(18):
+                            if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
+                                break
+                            time.sleep(0.4)
+                            dismiss_cookie_banner(driver)
+                            code_field = find_otp_field(driver, exclude_elements=(id_el,))
+                            if code_field is not None:
+                                break
+
+                            try:
+                                pg_low = (driver.page_source or "").lower()
+                            except Exception:
+                                pg_low = ""
+                            if any(
+                                nf in pg_low
+                                for nf in (
+                                    "no search results",
+                                    "your search did not return any results",
+                                    "couldn't find your account",
+                                    "no account found",
+                                )
+                            ):
+                                account_missing = True
+                                break
+
+                            step_acted = False
+                            # 1) "This is my account" account confirmation list
+                            for acc_xp in (
+                                "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                                "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                            ):
+                                try:
+                                    for ab in driver.find_elements(By.XPATH, acc_xp):
+                                        if ab and ab.is_displayed() and safe_click(drv=driver, el=ab):
+                                            step_acted = True
+                                            break
+                                    if step_acted:
+                                        break
+                                except Exception:
+                                    continue
+                            if step_acted:
+                                continue
+
+                            # 2) Choose SMS / WhatsApp / OTP radio delivery option if radios are shown
+                            try:
+                                radios = [
+                                    r for r in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']")
+                                    if r and r.is_enabled()
+                                ]
+                                if radios:
+                                    picked = None
+                                    for r in radios:
+                                        rv = ((r.get_attribute("value") or "") + " " + (r.get_attribute("id") or "")).lower()
+                                        if any(k in rv for k in ("sms", "whatsapp", "phone", "send_sms")):
+                                            picked = r
+                                            break
+                                    if picked is None:
+                                        picked = next((r for r in radios if r.is_selected()), radios[0])
+                                    if picked and not picked.is_selected():
+                                        safe_click(driver, picked)
+                                        time.sleep(0.2)
+                            except Exception:
+                                pass
+
+                            # 3) Click Continue / Send code / Next button in recovery dialog
+                            for cont_xp in (
+                                "//button[@name='reset_action']",
+                                "//button[@type='submit' and not(@name='did_submit')]",
+                                "//input[@type='submit' and not(@name='did_submit')]",
+                                "//a[contains(@href, '/recover/code') or contains(@href, 'send_sms')]",
+                                "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code'))]",
+                                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code')]",
+                            ):
+                                try:
+                                    for cb in driver.find_elements(By.XPATH, cont_xp):
+                                        if cb and cb.is_displayed():
+                                            # Avoid clicking "Continue as ..." unless no other submit exists
+                                            if safe_click(driver, cb):
+                                                step_acted = True
+                                                break
+                                    if step_acted:
+                                        break
+                                except Exception:
+                                    continue
+
+                        if code_field is not None or account_missing:
+                            break
+
+                    if account_missing:
+                        otp_error_detail = "Account Not Found on Facebook"
+                        notify(f"[{idx}/{total}] Account not found ({uid})")
+                    elif code_field is not None and not ctrl.stop_event.is_set():
+                        # Mandatory geo-proxy stabilization BEFORE pasting & confirming OTP
+                        pre_otp_wait = max(3, min(10, int(proxy_warmup_seconds)))
                         notify(f"[{idx}/{total}] Holding proxy {pre_otp_wait}s before OTP confirm...")
                         if sleep_interruptible(pre_otp_wait) and is_browser_open(driver):
                             set_input_value(driver, code_field, otp_to_fill)
-                            time.sleep(0.8)
+                            time.sleep(0.35)
                             click_continue_or_enter(driver, code_field)
-                            time.sleep(2.5)
                             otp_submitted = True
-                            notify(f"[{idx}/{total}] Login Success ({uid})")
+
+                            # Fast poll post-OTP steps: error, keep logged in, or Choose New Password
+                            for _ in range(15):
+                                if ctrl.stop_event.is_set() or not is_browser_open(driver):
+                                    break
+                                time.sleep(0.4)
+                                try:
+                                    cur_post_url = (driver.current_url or "").lower()
+                                    pg_post = (driver.page_source or "").lower()
+                                except Exception:
+                                    cur_post_url, pg_post = "", ""
+
+                                if any(
+                                    ep in pg_post
+                                    for ep in (
+                                        "didn't match",
+                                        "does not match",
+                                        "invalid code",
+                                        "incorrect code",
+                                        "wrong code",
+                                        "code has expired",
+                                    )
+                                ):
+                                    otp_error_detail = "Invalid or Expired OTP"
+                                    break
+
+                                # Handle post-OTP "Create/Choose a new password" recovery screen
+                                new_pw_inputs = [
+                                    el
+                                    for el in driver.find_elements(
+                                        By.CSS_SELECTOR,
+                                        "input[name='password_new'], input[name='new_password'], input[type='password']",
+                                    )
+                                    if el and el.is_displayed()
+                                ]
+                                if new_pw_inputs and not cur_post_url.split("?")[0].rstrip("/").endswith("/login"):
+                                    if target_password:
+                                        for npi in new_pw_inputs:
+                                            set_input_value(driver, npi, target_password)
+                                        time.sleep(0.3)
+                                        click_continue_or_enter(driver, new_pw_inputs[0])
+                                        time.sleep(1.8)
+                                        pwd_already_updated = True
+                                        pw_changed = True
+                                        final_password = target_password
+                                        notify(f"[{idx}/{total}] Recovery password set for {uid}")
+                                    else:
+                                        # Click Skip if admin doesn't want password changed
+                                        for sk_xp in (
+                                            "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'skip')]",
+                                            "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'skip')]",
+                                            "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'skip')]",
+                                        ):
+                                            for skb in driver.find_elements(By.XPATH, sk_xp):
+                                                if skb and skb.is_displayed() and safe_click(driver, skb):
+                                                    time.sleep(1.2)
+                                                    break
+                                    break
+
+                                # Handle "Log out of other devices" / "Trust device" / "Continue"
+                                for post_xp in (
+                                    "//button[@name='submit[Continue]']",
+                                    "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'keep me logged in') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'trust this device') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue'))]",
+                                    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'next')]",
+                                ):
+                                    clicked_next = False
+                                    for pb in driver.find_elements(By.XPATH, post_xp):
+                                        if pb and pb.is_displayed() and find_otp_field(driver) is None:
+                                            if safe_click(driver, pb):
+                                                clicked_next = True
+                                                time.sleep(1.0)
+                                                break
+                                    if clicked_next:
+                                        break
+
+                                try:
+                                    cks_now = driver.get_cookies()
+                                    if any(c.get("name") == "c_user" and c.get("value") for c in cks_now):
+                                        has_c_user = True
+                                        break
+                                except Exception:
+                                    pass
                     elif is_browser_open(driver) and not ctrl.stop_event.is_set() and not ctrl.next_event.is_set():
-                        notify(f"[{idx}/{total}] OTP field timeout ({uid})")
+                        otp_error_detail = "OTP Field Not Reached"
+                        notify(f"[{idx}/{total}] OTP field not reached ({uid})")
                 else:
+                    notify(f"[{idx}/{total}] Opening Facebook for {uid} [{proxy_label}]...")
+                    driver.get("https://www.facebook.com/login")
+                    if proxy_info and has_chrome_proxy_error(driver):
+                        raise RuntimeError("Chrome proxy tunnel/auth failed")
+                    dismiss_cookie_banner(driver)
+
+                    email_locators = [
+                        (By.XPATH, "//*[@id='_R_1h6kqsqppb6amH1_']"),
+                        (By.ID, "email"),
+                        (By.NAME, "email"),
+                        (By.CSS_SELECTOR, "input[name='email']"),
+                        (By.XPATH, "//input[@name='email']"),
+                    ]
+                    pass_locators = [
+                        (By.XPATH, "//*[@id='_R_1hmkqsqppb6amH1_']"),
+                        (By.ID, "pass"),
+                        (By.NAME, "pass"),
+                        (By.CSS_SELECTOR, "input[name='pass']"),
+                        (By.XPATH, "//input[@name='pass']"),
+                    ]
+
+                    email_el = find_first_clickable(driver, wait, email_locators)
+                    if email_el is None:
+                        raise RuntimeError("Could not locate email/number input")
+
+                    set_input_value(driver, email_el, uid)
+                    time.sleep(0.15)
                     pwd_el = find_first_clickable(driver, wait, pass_locators)
                     if pwd_el is None:
                         raise RuntimeError("Could not locate password input")
 
                     set_input_value(driver, pwd_el, pw)
-                    time.sleep(0.4)
+                    time.sleep(0.25)
 
                     clicked = False
                     try:
                         for el in driver.find_elements(
                             By.XPATH, "//*[@id='login_form']/div/div[1]/div/div[3]/div/div/div"
                         ):
-                            try:
-                                el.click()
+                            if safe_click(driver, el):
                                 clicked = True
                                 break
-                            except Exception:
-                                try:
-                                    driver.execute_script(
-                                        "arguments[0].scrollIntoView({block:'center'}); arguments[0].click();", el
-                                    )
-                                    clicked = True
-                                    break
-                                except Exception:
-                                    continue
 
                         if not clicked:
                             candidates = []
@@ -2347,19 +2581,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 )
                             )
                             for b in candidates:
-                                if b is None:
-                                    continue
-                                try:
-                                    b.click()
+                                if b is not None and safe_click(driver, b):
                                     clicked = True
                                     break
-                                except Exception:
-                                    try:
-                                        b.find_element(By.XPATH, "..").click()
-                                        clicked = True
-                                        break
-                                    except Exception:
-                                        continue
                     except Exception:
                         pass
 
@@ -2372,28 +2596,27 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     auth_token = direct_otp or secret_key
                     if auth_token:
                         notify(f"[{idx}/{total}] Waiting for 2FA/OTP...")
-                        time.sleep(3)
                         code_field = None
-                        for _ in range(25):
+                        for _ in range(20):
                             if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
                                 break
                             code_field = find_otp_field(driver, exclude_elements=(email_el, pwd_el))
                             if code_field is not None:
                                 break
-                            time.sleep(1)
+                            time.sleep(0.5)
 
                         if code_field is None:
                             notify(f"[{idx}/{total}] 2FA field not found ({uid})")
                         else:
-                            pre_otp_wait = max(5, min(10, int(proxy_warmup_seconds)))
+                            pre_otp_wait = max(3, min(10, int(proxy_warmup_seconds)))
                             notify(f"[{idx}/{total}] Holding proxy {pre_otp_wait}s before OTP confirm...")
                             if sleep_interruptible(pre_otp_wait) and is_browser_open(driver):
                                 totp_code = direct_otp if direct_otp else generate_otp(secret_key)
                                 notify(f"[{idx}/{total}] Filling 2FA: {totp_code}")
                                 set_input_value(driver, code_field, totp_code)
-                                time.sleep(0.8)
+                                time.sleep(0.4)
                                 click_continue_or_enter(driver, code_field)
-                                time.sleep(2.5)
+                                time.sleep(1.8)
                                 otp_submitted = True
                                 notify(f"[{idx}/{total}] 2FA submitted ({uid})")
                                 # Handle optional "Trust this device" / "Save browser" step
@@ -2405,17 +2628,19 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                             "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'trust') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'save')]",
                                         ):
                                             for tb in driver.find_elements(By.XPATH, tb_xpath):
-                                                if tb.is_displayed():
-                                                    try:
-                                                        tb.click()
-                                                    except Exception:
-                                                        driver.execute_script("arguments[0].click();", tb)
-                                                    time.sleep(2.0)
+                                                if tb.is_displayed() and safe_click(driver, tb):
+                                                    time.sleep(1.5)
                                                     break
                                 except Exception:
                                     pass
                     else:
-                        time.sleep(2.5)
+                        for _ in range(8):
+                            time.sleep(0.35)
+                            try:
+                                if "/login" not in (driver.current_url or "").lower():
+                                    break
+                            except Exception:
+                                break
                         notify(f"[{idx}/{total}] Login submitted ({uid})")
 
                 login_ok = False
@@ -2425,6 +2650,17 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         cur_url = (driver.current_url or "").lower()
                     except Exception:
                         cur_url = ""
+                    try:
+                        pg_src_low = (driver.page_source or "").lower()
+                    except Exception:
+                        pg_src_low = ""
+                    try:
+                        cks_check = driver.get_cookies()
+                        if any(c.get("name") == "c_user" and c.get("value") for c in cks_check):
+                            has_c_user = True
+                    except Exception:
+                        pass
+
                     has_login_err = False
                     for err_sel in ("#error_box", "div[data-testid='royal_login_error']"):
                         try:
@@ -2434,15 +2670,29 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 break
                         except Exception:
                             pass
+
+                    is_checkpoint = (
+                        "checkpoint" in cur_url
+                        or "suspended" in cur_url
+                        or "account has been disabled" in pg_src_low
+                        or "account has been suspended" in pg_src_low
+                    )
                     still_on_login = "/login" in cur_url and "two_step" not in cur_url and "checkpoint" not in cur_url
-                    if fmt == "number:otp" or (not pw and direct_otp):
-                        if otp_submitted and not has_login_err:
+
+                    if is_otp_recovery:
+                        if otp_error_detail:
+                            outcome_detail = otp_error_detail
+                        elif is_checkpoint and not has_c_user:
+                            outcome_detail = "Account Checkpoint / Suspended"
+                        elif otp_submitted and not has_login_err and (has_c_user or pwd_already_updated or "/recover/code" not in cur_url):
                             login_ok = True
                             outcome_detail = "Login Success"
                         else:
-                            outcome_detail = "OTP Not Submitted"
+                            outcome_detail = "OTP Not Accepted"
                     else:
-                        if not has_login_err and (not still_on_login or otp_submitted):
+                        if is_checkpoint and not has_c_user:
+                            outcome_detail = "Account Checkpoint / Suspended"
+                        elif not has_login_err and (has_c_user or not still_on_login or otp_submitted):
                             login_ok = True
                             outcome_detail = "Login Success"
                         elif has_login_err:
@@ -2450,156 +2700,151 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         else:
                             outcome_detail = "Still on Login Page"
 
-                final_password = pw
-                pw_changed = False
                 if login_ok and target_password:
-                    notify(f"[{idx}/{total}] Changing password for {uid}...")
-                    pwd_change_success = False
-                    change_urls = [
-                        "https://accountscenter.facebook.com/password_and_security/password/change",
-                        "https://www.facebook.com/settings?tab=security&section=password",
-                        "https://m.facebook.com/settings/security/password/",
-                    ]
-                    for ch_url in change_urls:
-                        if ctrl.stop_event.is_set() or not is_browser_open(driver):
-                            break
-                        try:
-                            driver.get(ch_url)
-                            time.sleep(2.5)
+                    pwd_change_success = bool(pwd_already_updated)
+                    if pwd_change_success:
+                        final_password = target_password
+                        pw_changed = True
+                    else:
+                        notify(f"[{idx}/{total}] Changing password for {uid}...")
+                        change_urls = [
+                            "https://accountscenter.facebook.com/password_and_security/password/change",
+                            "https://www.facebook.com/settings?tab=security&section=password",
+                            "https://m.facebook.com/settings/security/password/",
+                        ]
+                        for ch_url in change_urls:
+                            if ctrl.stop_event.is_set() or not is_browser_open(driver):
+                                break
+                            try:
+                                driver.get(ch_url)
+                                time.sleep(1.6)
 
-                            # Accounts Center often asks to select the Facebook profile before showing password inputs
-                            vis_check = [
-                                el for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
-                                if el and el.is_displayed()
-                            ]
-                            if not vis_check and "accountscenter.facebook.com" in (driver.current_url or "").lower():
-                                try:
-                                    for prof_btn in driver.find_elements(
-                                        By.XPATH, "//div[@role='button' or @role='link']//span[normalize-space(.)!='']"
-                                    ):
-                                        txt_p = (prof_btn.text or "").strip().lower()
-                                        if txt_p and "change password" not in txt_p and "learn more" not in txt_p:
-                                            try:
-                                                prof_btn.click()
-                                            except Exception:
-                                                driver.execute_script("arguments[0].click();", prof_btn)
-                                            time.sleep(2.0)
-                                            break
-                                except Exception:
-                                    pass
-
-                            cur_pwd_el = None
-                            new_pwd_els = []
-                            for p_by, p_val in (
-                                (By.NAME, "password_old"),
-                                (By.NAME, "current_password"),
-                                (By.NAME, "old_password"),
-                            ):
-                                for el in driver.find_elements(p_by, p_val):
-                                    if el and el.is_displayed():
-                                        cur_pwd_el = el
-                                        break
-                                if cur_pwd_el is not None:
-                                    break
-
-                            for p_by, p_val in (
-                                (By.NAME, "password_new"),
-                                (By.NAME, "new_password"),
-                                (By.NAME, "password_confirm"),
-                                (By.NAME, "reenter_new_password"),
-                            ):
-                                for el in driver.find_elements(p_by, p_val):
-                                    if el and el.is_displayed() and el not in new_pwd_els:
-                                        new_pwd_els.append(el)
-
-                            # Fallback generic password inputs on Accounts Center React page
-                            if not new_pwd_els:
-                                vis_pw = [
-                                    el
-                                    for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
+                                # Accounts Center often asks to select the Facebook profile before showing password inputs
+                                vis_check = [
+                                    el for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
                                     if el and el.is_displayed()
                                 ]
-                                if len(vis_pw) >= 3:
-                                    cur_pwd_el = vis_pw[0]
-                                    new_pwd_els = vis_pw[1:3]
-                                elif len(vis_pw) == 2 and not pw:
-                                    new_pwd_els = vis_pw[:2]
+                                if not vis_check and "accountscenter.facebook.com" in (driver.current_url or "").lower():
+                                    try:
+                                        for prof_btn in driver.find_elements(
+                                            By.XPATH, "//div[@role='button' or @role='link']//span[normalize-space(.)!='']"
+                                        ):
+                                            txt_p = (prof_btn.text or "").strip().lower()
+                                            if txt_p and "change password" not in txt_p and "learn more" not in txt_p:
+                                                safe_click(driver, prof_btn)
+                                                time.sleep(1.5)
+                                                break
+                                    except Exception:
+                                        pass
 
-                            if new_pwd_els and (cur_pwd_el is not None and pw):
-                                set_input_value(driver, cur_pwd_el, pw)
-                                for nel in new_pwd_els:
-                                    set_input_value(driver, nel, target_password)
-                            elif len(new_pwd_els) >= 2 and not pw and cur_pwd_el is None:
-                                for nel in new_pwd_els:
-                                    set_input_value(driver, nel, target_password)
-                            else:
-                                continue
-
-                            time.sleep(0.6)
-                            submitted_pw = False
-                            for btn_xpath in (
-                                "//button[@type='submit']",
-                                "//input[@type='submit']",
-                                "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'change password') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'save changes'))]",
-                                "//span[contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'save changes') or contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'change password')]",
-                            ):
-                                for b in driver.find_elements(By.XPATH, btn_xpath):
-                                    if b.is_displayed():
-                                        try:
-                                            b.click()
-                                        except Exception:
-                                            driver.execute_script("arguments[0].click();", b)
-                                        submitted_pw = True
+                                cur_pwd_el = None
+                                new_pwd_els = []
+                                for p_by, p_val in (
+                                    (By.NAME, "password_old"),
+                                    (By.NAME, "current_password"),
+                                    (By.NAME, "old_password"),
+                                ):
+                                    for el in driver.find_elements(p_by, p_val):
+                                        if el and el.is_displayed():
+                                            cur_pwd_el = el
+                                            break
+                                    if cur_pwd_el is not None:
                                         break
-                                if submitted_pw:
-                                    break
 
-                            if submitted_pw:
-                                time.sleep(3.5)
-                                err_found = False
-                                confirmed = False
-                                try:
-                                    page_low = (driver.page_source or "").lower()
-                                    after_url = (driver.current_url or "").lower()
-                                    err_phrases = (
-                                        "incorrect password",
-                                        "password you entered is incorrect",
-                                        "passwords don't match",
-                                        "passwords do not match",
-                                        "at least 6 characters",
-                                        "too short",
-                                        "create a stronger password",
-                                        "you can't make this change",
-                                        "something went wrong",
-                                        "try again later",
-                                    )
-                                    if any(ep in page_low for ep in err_phrases):
-                                        err_found = True
-                                    ok_phrases = (
-                                        "password changed",
-                                        "you changed your password",
-                                        "password has been changed",
-                                        "changes saved",
-                                    )
-                                    still_pw_inputs = [
+                                for p_by, p_val in (
+                                    (By.NAME, "password_new"),
+                                    (By.NAME, "new_password"),
+                                    (By.NAME, "password_confirm"),
+                                    (By.NAME, "reenter_new_password"),
+                                ):
+                                    for el in driver.find_elements(p_by, p_val):
+                                        if el and el.is_displayed() and el not in new_pwd_els:
+                                            new_pwd_els.append(el)
+
+                                # Fallback generic password inputs on Accounts Center React page
+                                if not new_pwd_els:
+                                    vis_pw = [
                                         el
                                         for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
                                         if el and el.is_displayed()
                                     ]
-                                    if any(okp in page_low for okp in ok_phrases):
-                                        confirmed = True
-                                    elif not still_pw_inputs or (after_url != ch_url.lower() and "/password/change" not in after_url):
-                                        confirmed = True
-                                except Exception:
-                                    pass
-                                if confirmed and not err_found:
-                                    pwd_change_success = True
-                                    final_password = target_password
-                                    pw_changed = True
-                                    notify(f"[{idx}/{total}] Password changed for {uid}")
-                                    break
-                        except Exception:
-                            continue
+                                    if len(vis_pw) >= 3:
+                                        cur_pwd_el = vis_pw[0]
+                                        new_pwd_els = vis_pw[1:3]
+                                    elif not pw and len(vis_pw) >= 1:
+                                        new_pwd_els = vis_pw[:2]
+
+                                if new_pwd_els and (cur_pwd_el is not None and pw):
+                                    set_input_value(driver, cur_pwd_el, pw)
+                                    for nel in new_pwd_els:
+                                        set_input_value(driver, nel, target_password)
+                                elif len(new_pwd_els) >= 1 and not pw and cur_pwd_el is None:
+                                    for nel in new_pwd_els:
+                                        set_input_value(driver, nel, target_password)
+                                else:
+                                    continue
+
+                                time.sleep(0.4)
+                                submitted_pw = False
+                                for btn_xpath in (
+                                    "//button[@type='submit']",
+                                    "//input[@type='submit']",
+                                    "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'change password') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'save changes'))]",
+                                    "//span[contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'save changes') or contains(translate(text(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'change password')]",
+                                ):
+                                    for b in driver.find_elements(By.XPATH, btn_xpath):
+                                        if b.is_displayed() and safe_click(driver, b):
+                                            submitted_pw = True
+                                            break
+                                    if submitted_pw:
+                                        break
+
+                                if submitted_pw:
+                                    time.sleep(2.2)
+                                    err_found = False
+                                    confirmed = False
+                                    try:
+                                        page_low = (driver.page_source or "").lower()
+                                        after_url = (driver.current_url or "").lower()
+                                        err_phrases = (
+                                            "incorrect password",
+                                            "password you entered is incorrect",
+                                            "passwords don't match",
+                                            "passwords do not match",
+                                            "at least 6 characters",
+                                            "too short",
+                                            "create a stronger password",
+                                            "you can't make this change",
+                                            "something went wrong",
+                                            "try again later",
+                                        )
+                                        if any(ep in page_low for ep in err_phrases):
+                                            err_found = True
+                                        ok_phrases = (
+                                            "password changed",
+                                            "you changed your password",
+                                            "password has been changed",
+                                            "changes saved",
+                                        )
+                                        still_pw_inputs = [
+                                            el
+                                            for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
+                                            if el and el.is_displayed()
+                                        ]
+                                        if any(okp in page_low for okp in ok_phrases):
+                                            confirmed = True
+                                        elif not still_pw_inputs or (after_url != ch_url.lower() and "/password/change" not in after_url):
+                                            confirmed = True
+                                    except Exception:
+                                        pass
+                                    if confirmed and not err_found:
+                                        pwd_change_success = True
+                                        final_password = target_password
+                                        pw_changed = True
+                                        notify(f"[{idx}/{total}] Password changed for {uid}")
+                                        break
+                            except Exception:
+                                continue
 
                     if not pwd_change_success:
                         if require_pw_change:
@@ -2742,7 +2987,7 @@ class TelegramAPI:
         if _requests is not None:
             self._session = _requests.Session()
             if _HTTPAdapter is not None:
-                adapter = _HTTPAdapter(pool_connections=64, pool_maxsize=64)
+                adapter = _HTTPAdapter(pool_connections=128, pool_maxsize=128)
                 self._session.mount("https://", adapter)
                 self._session.mount("http://", adapter)
 
@@ -2960,20 +3205,24 @@ def _normalize_ui_text(text: str) -> str:
             out.append(chr(97 + (o - 0x1D5EE)))
         elif 0x1D7EC <= o <= 0x1D7F5:
             out.append(chr(48 + (o - 0x1D7EC)))
-        else:
+        elif ch.isascii() and (ch.isalnum() or ch.isspace()):
             out.append(ch)
-    return "".join(out).strip().upper()
+    return " ".join("".join(out).upper().split())
 
 
-BTN_FB_OTP_SEL = _to_bold_ui("FB OTP SEL")
-BTN_GEN_2FA = _to_bold_ui("GEN 2FA")
-BTN_MY_DETAILS = _to_bold_ui("MY DETAILS")
-BTN_STATUS = _to_bold_ui("STATUS")
-BTN_WALLET = _to_bold_ui("WALLET")
-BTN_MY_REPORTS = _to_bold_ui("MY REPORTS")
-BTN_SETTINGS = _to_bold_ui("SETTINGS")
-BTN_FORMATS = _to_bold_ui("FORMATS")
-BTN_ADMIN_PANEL = _to_bold_ui("ADMIN PANEL")
+def _btn(emoji: str, label: str) -> str:
+    return f"{emoji} {_to_bold_ui(label)}"
+
+
+BTN_FB_OTP_SEL = _btn("🔐", "FB OTP SEL")
+BTN_GEN_2FA = _btn("🛡️", "GEN 2FA")
+BTN_MY_DETAILS = _btn("👤", "MY DETAILS")
+BTN_STATUS = _btn("📡", "STATUS")
+BTN_WALLET = _btn("💰", "WALLET")
+BTN_MY_REPORTS = _btn("📊", "MY REPORTS")
+BTN_SETTINGS = _btn("⚙️", "SETTINGS")
+BTN_FORMATS = _btn("📄", "FORMATS")
+BTN_ADMIN_PANEL = _btn("👑", "ADMIN PANEL")
 
 
 def main_reply_keyboard(is_admin: bool = False) -> Dict[str, Any]:
@@ -2996,14 +3245,14 @@ def main_reply_keyboard(is_admin: bool = False) -> Dict[str, Any]:
 def parsed_actions_keyboard(has_2fa: bool, count: int) -> Dict[str, Any]:
     rows = [
         [
-            {"text": _to_bold_ui(f"RUN LOGIN ({count})"), "callback_data": "run_parsed"},
-            {"text": _to_bold_ui("HEADLESS"), "callback_data": "run_headless"},
+            {"text": _btn("▶️", f"RUN LOGIN ({count})"), "callback_data": "run_parsed"},
+            {"text": _btn("🥷", "HEADLESS"), "callback_data": "run_headless"},
         ]
     ]
     row2 = []
     if has_2fa:
-        row2.append({"text": _to_bold_ui("GEN 2FA"), "callback_data": "gen_parsed_2fa"})
-    row2.append({"text": _to_bold_ui("CLEAR"), "callback_data": "clear_pending"})
+        row2.append({"text": _btn("🛡️", "GEN 2FA"), "callback_data": "gen_parsed_2fa"})
+    row2.append({"text": _btn("🗑️", "CLEAR"), "callback_data": "clear_pending"})
     rows.append(row2)
     return {"inline_keyboard": rows}
 
@@ -3012,16 +3261,16 @@ def active_job_keyboard() -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui("SCREENSHOT"), "callback_data": "job_screenshot"},
-                {"text": _to_bold_ui("SEND OTP"), "callback_data": "job_send_otp"},
+                {"text": _btn("📸", "SCREENSHOT"), "callback_data": "job_screenshot"},
+                {"text": _btn("📲", "SEND OTP"), "callback_data": "job_send_otp"},
             ],
             [
-                {"text": _to_bold_ui("NEXT"), "callback_data": "job_next"},
-                {"text": _to_bold_ui("STOP"), "callback_data": "job_stop"},
+                {"text": _btn("⏭️", "NEXT"), "callback_data": "job_next"},
+                {"text": _btn("🛑", "STOP"), "callback_data": "job_stop"},
             ],
             [
-                {"text": _to_bold_ui("LOGS"), "callback_data": "view_logs"},
-                {"text": _to_bold_ui("REFRESH"), "callback_data": "job_status"},
+                {"text": _btn("📜", "LOGS"), "callback_data": "view_logs"},
+                {"text": _btn("🔄", "REFRESH"), "callback_data": "job_status"},
             ],
         ]
     }
@@ -3031,8 +3280,8 @@ def idle_status_keyboard() -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui("DEBUG LOG"), "callback_data": "view_logs"},
-                {"text": _to_bold_ui("CLEAR LOG"), "callback_data": "clear_logs"},
+                {"text": _btn("📜", "DEBUG LOG"), "callback_data": "view_logs"},
+                {"text": _btn("🧹", "CLEAR LOG"), "callback_data": "clear_logs"},
             ]
         ]
     }
@@ -3044,10 +3293,10 @@ def settings_keyboard(settings: Dict[str, Any]) -> Dict[str, Any]:
     shot_lbl = "ON" if settings["auto_screenshot"] else "OFF"
     return {
         "inline_keyboard": [
-            [{"text": _to_bold_ui(f"BROWSER : {browser_lbl}"), "callback_data": "set_toggle_headless"}],
-            [{"text": _to_bold_ui(f"AUTO CLOSE : {close_lbl}"), "callback_data": "set_toggle_autoclose"}],
-            [{"text": _to_bold_ui(f"SCREENSHOT : {shot_lbl}"), "callback_data": "set_toggle_screenshot"}],
-            [{"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"}],
+            [{"text": _btn("🌐", f"BROWSER : {browser_lbl}"), "callback_data": "set_toggle_headless"}],
+            [{"text": _btn("🔒", f"AUTO CLOSE : {close_lbl}"), "callback_data": "set_toggle_autoclose"}],
+            [{"text": _btn("📸", f"SCREENSHOT : {shot_lbl}"), "callback_data": "set_toggle_screenshot"}],
+            [{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}],
         ]
     }
 
@@ -3056,66 +3305,66 @@ def admin_panel_keyboard(
     is_main_admin: bool = True, auto_2fa: bool = False, maintenance: bool = False
 ) -> Dict[str, Any]:
     twofa_lbl = "ON" if auto_2fa else "OFF"
-    maint_lbl = "MAINT : ON" if maintenance else "BOT CONTROL"
+    maint_btn = _btn("🚧", "MAINT : ON") if maintenance else _btn("🎛️", "BOT CONTROL")
     rows = [
         [
-            {"text": _to_bold_ui("PROXY SETUP"), "callback_data": "adm_proxy"},
-            {"text": _to_bold_ui("SAVED ACCOUNTS"), "callback_data": "adm_saved_accs"},
+            {"text": _btn("🌐", "PROXY SETUP"), "callback_data": "adm_proxy"},
+            {"text": _btn("💾", "SAVED ACCOUNTS"), "callback_data": "adm_saved_accs"},
         ],
         [
-            {"text": _to_bold_ui("SERIES RATES"), "callback_data": "adm_rates"},
-            {"text": _to_bold_ui(maint_lbl), "callback_data": "adm_bot_ctrl"},
+            {"text": _btn("💹", "SERIES RATES"), "callback_data": "adm_rates"},
+            {"text": maint_btn, "callback_data": "adm_bot_ctrl"},
         ],
         [
-            {"text": _to_bold_ui(f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
-            {"text": _to_bold_ui("SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
+            {"text": _btn("🔐", f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
+            {"text": _btn("🔑", "SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
         ],
         [
-            {"text": _to_bold_ui("REPORT SYSTEM"), "callback_data": "adm_reports"},
-            {"text": _to_bold_ui("WITHDRAW SETUP"), "callback_data": "adm_withdraws"},
+            {"text": _btn("📋", "REPORT SYSTEM"), "callback_data": "adm_reports"},
+            {"text": _btn("💳", "WITHDRAW SETUP"), "callback_data": "adm_withdraws"},
         ],
         [
-            {"text": _to_bold_ui("USERS DATA"), "callback_data": "adm_users"},
-            {"text": _to_bold_ui("LOGIN HISTORY"), "callback_data": "adm_history"},
+            {"text": _btn("👥", "USERS DATA"), "callback_data": "adm_users"},
+            {"text": _btn("📜", "LOGIN HISTORY"), "callback_data": "adm_history"},
         ],
         [
-            {"text": _to_bold_ui("BOT STATS"), "callback_data": "adm_stats"},
-            {"text": _to_bold_ui("BROADCAST"), "callback_data": "adm_broadcast"},
+            {"text": _btn("📊", "BOT STATS"), "callback_data": "adm_stats"},
+            {"text": _btn("📢", "BROADCAST"), "callback_data": "adm_broadcast"},
         ],
     ]
     if is_main_admin:
         rows.append(
             [
-                {"text": _to_bold_ui("SUB ADMINS"), "callback_data": "adm_subadmins"},
-                {"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"},
+                {"text": _btn("🛡️", "SUB ADMINS"), "callback_data": "adm_subadmins"},
+                {"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"},
             ]
         )
     else:
-        rows.append([{"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"}])
+        rows.append([{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}])
     return {"inline_keyboard": rows}
 
 
 def admin_proxy_keyboard(cfg: Dict[str, Any]) -> Dict[str, Any]:
     mand = "ON" if cfg.get("mandatory", True) else "OFF"
     auto_c = "ON" if cfg.get("auto_country", True) else "OFF"
-    warmup = int(cfg.get("warmup_seconds", 7))
+    warmup = int(cfg.get("warmup_seconds", 5))
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui("SET PROXY"), "callback_data": "adm_proxy_set"},
-                {"text": _to_bold_ui("TEST PROXY"), "callback_data": "adm_proxy_test"},
+                {"text": _btn("➕", "SET PROXY"), "callback_data": "adm_proxy_set"},
+                {"text": _btn("🧪", "TEST PROXY"), "callback_data": "adm_proxy_test"},
             ],
             [
-                {"text": _to_bold_ui(f"MANDATORY : {mand}"), "callback_data": "adm_proxy_mand"},
-                {"text": _to_bold_ui(f"AUTO COUNTRY : {auto_c}"), "callback_data": "adm_proxy_country"},
+                {"text": _btn("🔒", f"MANDATORY : {mand}"), "callback_data": "adm_proxy_mand"},
+                {"text": _btn("🌍", f"AUTO COUNTRY : {auto_c}"), "callback_data": "adm_proxy_country"},
             ],
             [
-                {"text": _to_bold_ui(f"WARMUP : {warmup}S"), "callback_data": "adm_proxy_warmup"},
-                {"text": _to_bold_ui("REMOVE DEAD"), "callback_data": "adm_proxy_prune"},
+                {"text": _btn("⏱️", f"WARMUP : {warmup}S"), "callback_data": "adm_proxy_warmup"},
+                {"text": _btn("🧹", "REMOVE DEAD"), "callback_data": "adm_proxy_prune"},
             ],
             [
-                {"text": _to_bold_ui("CLEAR PROXY"), "callback_data": "adm_proxy_clear"},
-                {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+                {"text": _btn("🗑️", "CLEAR PROXY"), "callback_data": "adm_proxy_clear"},
+                {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
             ],
         ]
     }
@@ -3126,18 +3375,18 @@ def admin_report_keyboard(rcfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui("VERIFY GOOD LIST"), "callback_data": "adm_rep_verify_list"},
-                {"text": _to_bold_ui("REJECT BAD LIST"), "callback_data": "adm_rep_reject_list"},
+                {"text": _btn("✅", "VERIFY GOOD LIST"), "callback_data": "adm_rep_verify_list"},
+                {"text": _btn("❌", "REJECT BAD LIST"), "callback_data": "adm_rep_reject_list"},
             ],
             [
-                {"text": _to_bold_ui("VERIFY ALL PENDING"), "callback_data": "adm_rep_verify_all"},
-                {"text": _to_bold_ui("REJECT REMAINING"), "callback_data": "adm_rep_reject_rest"},
+                {"text": _btn("⚡", "VERIFY ALL PENDING"), "callback_data": "adm_rep_verify_all"},
+                {"text": _btn("🚫", "REJECT REMAINING"), "callback_data": "adm_rep_reject_rest"},
             ],
             [
-                {"text": _to_bold_ui(f"DELAY : {hours}H"), "callback_data": "adm_rep_toggle_hours"},
-                {"text": _to_bold_ui("SERIES RATES"), "callback_data": "adm_rates"},
+                {"text": _btn("⏱️", f"DELAY : {hours}H"), "callback_data": "adm_rep_toggle_hours"},
+                {"text": _btn("💹", "SERIES RATES"), "callback_data": "adm_rates"},
             ],
-            [{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}],
+            [{"text": _btn("🔙", "BACK"), "callback_data": "adm_home"}],
         ]
     }
 
@@ -3152,20 +3401,20 @@ def admin_series_rates_keyboard(rcfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui(f"1000 SERIES : {r1000:.2f} {curr}"), "callback_data": "adm_rate_set_1000"},
-                {"text": _to_bold_ui(f"615 SERIES : {r615:.2f} {curr}"), "callback_data": "adm_rate_set_615"},
+                {"text": _btn("🔢", f"1000 SERIES : {r1000:.2f} {curr}"), "callback_data": "adm_rate_set_1000"},
+                {"text": _btn("🆔", f"615 SERIES : {r615:.2f} {curr}"), "callback_data": "adm_rate_set_615"},
             ],
             [
-                {"text": _to_bold_ui(f"OTHER SERIES : {rother:.2f} {curr}"), "callback_data": "adm_rate_set_other"},
-                {"text": _to_bold_ui("SET ALL SERIES RATE"), "callback_data": "adm_rate_set_all"},
+                {"text": _btn("🌐", f"OTHER SERIES : {rother:.2f} {curr}"), "callback_data": "adm_rate_set_other"},
+                {"text": _btn("💰", "SET ALL SERIES RATE"), "callback_data": "adm_rate_set_all"},
             ],
             [
-                {"text": _to_bold_ui(f"CURRENCY : {curr}"), "callback_data": "adm_rate_currency"},
-                {"text": _to_bold_ui(f"DELAY : {hours}H"), "callback_data": "adm_rep_toggle_hours"},
+                {"text": _btn("💱", f"CURRENCY : {curr}"), "callback_data": "adm_rate_currency"},
+                {"text": _btn("⏱️", f"DELAY : {hours}H"), "callback_data": "adm_rep_toggle_hours"},
             ],
             [
-                {"text": _to_bold_ui("REPORT SYSTEM"), "callback_data": "adm_reports"},
-                {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+                {"text": _btn("📋", "REPORT SYSTEM"), "callback_data": "adm_reports"},
+                {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
             ],
         ]
     }
@@ -3191,28 +3440,28 @@ def admin_bot_control_keyboard(bcfg: Dict[str, Any], auto_2fa: bool, target_pwd:
     return {
         "inline_keyboard": [
             [
-                {"text": _to_bold_ui(f"MAINTENANCE : {maint_lbl}"), "callback_data": "adm_ctrl_maint"},
-                {"text": _to_bold_ui(f"AUTO LOGIN : {autolog_lbl}"), "callback_data": "adm_ctrl_autologin"},
+                {"text": _btn("🚧", f"MAINTENANCE : {maint_lbl}"), "callback_data": "adm_ctrl_maint"},
+                {"text": _btn("⚡", f"AUTO LOGIN : {autolog_lbl}"), "callback_data": "adm_ctrl_autologin"},
             ],
             [
-                {"text": _to_bold_ui(f"PW CHANGE : {pwreq_lbl}"), "callback_data": "adm_ctrl_pwreq"},
-                {"text": _to_bold_ui(f"SERIES : {series_lbl}"), "callback_data": "adm_ctrl_series"},
+                {"text": _btn("🔑", f"PW CHANGE : {pwreq_lbl}"), "callback_data": "adm_ctrl_pwreq"},
+                {"text": _btn("🏷️", f"SERIES : {series_lbl}"), "callback_data": "adm_ctrl_series"},
             ],
             [
-                {"text": _to_bold_ui(f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
-                {"text": _to_bold_ui("SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
+                {"text": _btn("🔐", f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
+                {"text": _btn("🔑", "SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
             ],
             [
-                {"text": _to_bold_ui(f"FORCE CHANNEL : {ch_set}"), "callback_data": "adm_ctrl_channel"},
-                {"text": _to_bold_ui(f"SUPPORT : {sup_set}"), "callback_data": "adm_ctrl_support"},
+                {"text": _btn("📢", f"FORCE CHANNEL : {ch_set}"), "callback_data": "adm_ctrl_channel"},
+                {"text": _btn("🎧", f"SUPPORT : {sup_set}"), "callback_data": "adm_ctrl_support"},
             ],
             [
-                {"text": _to_bold_ui("BACKUP DATA"), "callback_data": "adm_backup_db"},
-                {"text": _to_bold_ui("CLEAR HISTORY"), "callback_data": "adm_clear_hist"},
+                {"text": _btn("💾", "BACKUP DATA"), "callback_data": "adm_backup_db"},
+                {"text": _btn("🗑️", "CLEAR HISTORY"), "callback_data": "adm_clear_hist"},
             ],
             [
-                {"text": _to_bold_ui("CLEAR DEBUG LOG"), "callback_data": "adm_clear_logs"},
-                {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+                {"text": _btn("🧹", "CLEAR DEBUG LOG"), "callback_data": "adm_clear_logs"},
+                {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
             ],
         ]
     }
@@ -3226,32 +3475,32 @@ def admin_withdraw_keyboard(wcfg: Dict[str, Any], pending_reqs: List[Dict[str, A
     min_amt = float(wcfg.get("min_amount", 10.0))
     rows = [
         [
-            {"text": _to_bold_ui(f"WITHDRAW : {w_on}"), "callback_data": "adm_wd_toggle_all"},
-            {"text": _to_bold_ui(f"MIN : {min_amt:.0f} TK"), "callback_data": "adm_wd_set_min"},
+            {"text": _btn("💳", f"WITHDRAW : {w_on}"), "callback_data": "adm_wd_toggle_all"},
+            {"text": _btn("💵", f"MIN : {min_amt:.0f} TK"), "callback_data": "adm_wd_set_min"},
         ],
         [
-            {"text": _to_bold_ui(f"BKASH : {b_on}"), "callback_data": "adm_wd_toggle_bkash"},
-            {"text": _to_bold_ui(f"NAGAD : {n_on}"), "callback_data": "adm_wd_toggle_nagad"},
-            {"text": _to_bold_ui(f"BINANCE : {bi_on}"), "callback_data": "adm_wd_toggle_binance"},
+            {"text": _btn("📱", f"BKASH : {b_on}"), "callback_data": "adm_wd_toggle_bkash"},
+            {"text": _btn("📲", f"NAGAD : {n_on}"), "callback_data": "adm_wd_toggle_nagad"},
+            {"text": _btn("🟡", f"BINANCE : {bi_on}"), "callback_data": "adm_wd_toggle_binance"},
         ],
     ]
     for r in pending_reqs[:6]:
         rid = r["id"]
         rows.append(
             [
-                {"text": _to_bold_ui(f"PAY {rid} ({r['amount']:.0f})"), "callback_data": f"adm_wd_pay:{rid}"},
-                {"text": _to_bold_ui(f"REJECT {rid}"), "callback_data": f"adm_wd_rej:{rid}"},
+                {"text": _btn("✅", f"PAY {rid} ({r['amount']:.0f})"), "callback_data": f"adm_wd_pay:{rid}"},
+                {"text": _btn("❌", f"REJECT {rid}"), "callback_data": f"adm_wd_rej:{rid}"},
             ]
         )
-    rows.append([{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}])
+    rows.append([{"text": _btn("🔙", "BACK"), "callback_data": "adm_home"}])
     return {"inline_keyboard": rows}
 
 
 def admin_subadmin_keyboard(sub_ids: List[int]) -> Dict[str, Any]:
-    rows = [[{"text": _to_bold_ui("ADD SUB ADMIN"), "callback_data": "adm_sub_add"}]]
+    rows = [[{"text": _btn("➕", "ADD SUB ADMIN"), "callback_data": "adm_sub_add"}]]
     for sid in sub_ids[:10]:
-        rows.append([{"text": _to_bold_ui(f"REMOVE {sid}"), "callback_data": f"adm_sub_del:{sid}"}])
-    rows.append([{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}])
+        rows.append([{"text": _btn("🗑️", f"REMOVE {sid}"), "callback_data": f"adm_sub_del:{sid}"}])
+    rows.append([{"text": _btn("🔙", "BACK"), "callback_data": "adm_home"}])
     return {"inline_keyboard": rows}
 
 
@@ -3260,23 +3509,24 @@ def user_wallet_keyboard(wcfg: Dict[str, Any]) -> Dict[str, Any]:
     if wcfg.get("enabled", True) and any(wcfg.get(m, False) for m in ("bkash", "nagad", "binance")):
         rows.append(
             [
-                {"text": _to_bold_ui("WITHDRAW"), "callback_data": "usr_withdraw"},
-                {"text": _to_bold_ui("MY DETAILS"), "callback_data": "usr_details"},
+                {"text": _btn("💸", "WITHDRAW"), "callback_data": "usr_withdraw"},
+                {"text": _btn("👤", "MY DETAILS"), "callback_data": "usr_details"},
             ]
         )
     else:
-        rows.append([{"text": _to_bold_ui("MY DETAILS"), "callback_data": "usr_details"}])
-    rows.append([{"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"}])
+        rows.append([{"text": _btn("👤", "MY DETAILS"), "callback_data": "usr_details"}])
+    rows.append([{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}])
     return {"inline_keyboard": rows}
 
 
 def withdraw_method_keyboard(wcfg: Dict[str, Any]) -> Dict[str, Any]:
+    m_icons = {"bkash": "📱", "nagad": "📲", "binance": "🟡"}
     row = []
     for m in ("bkash", "nagad", "binance"):
         if wcfg.get(m, False):
-            row.append({"text": _to_bold_ui(m.upper()), "callback_data": f"wd_method:{m}"})
+            row.append({"text": _btn(m_icons.get(m, "💳"), m.upper()), "callback_data": f"wd_method:{m}"})
     rows = [row] if row else []
-    rows.append([{"text": _to_bold_ui("CANCEL"), "callback_data": "close_msg"}])
+    rows.append([{"text": _btn("❌", "CANCEL"), "callback_data": "close_msg"}])
     return {"inline_keyboard": rows}
 
 
@@ -3383,8 +3633,8 @@ class FBLoginTelegramBot:
                     self.api.answer_callback_query(cq_id, f"Join {channel} first", show_alert=True)
                 kb_rows: List[List[Dict[str, str]]] = []
                 if channel.startswith("@"):
-                    kb_rows.append([{"text": _to_bold_ui("JOIN CHANNEL"), "url": f"https://t.me/{channel.lstrip('@')}"}])
-                kb_rows.append([{"text": _to_bold_ui("CHECK JOIN"), "callback_data": "usr_check_join"}])
+                    kb_rows.append([{"text": _btn("📢", "JOIN CHANNEL"), "url": f"https://t.me/{channel.lstrip('@')}"}])
+                kb_rows.append([{"text": _btn("✅", "CHECK JOIN"), "callback_data": "usr_check_join"}])
                 self.api.send_message(
                     chat_id,
                     f"<b>CHANNEL JOIN REQUIRED</b>\n━━━━━━━━━━━━━━\n<b>Please join</b> <code>{html.escape(channel)}</code> <b>then tap CHECK JOIN.</b>",
@@ -3533,7 +3783,7 @@ class FBLoginTelegramBot:
         self.api.send_message(
             chat_id,
             "\n".join(lines),
-            reply_markup={"inline_keyboard": [[{"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"}]]},
+            reply_markup={"inline_keyboard": [[{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}]]},
         )
 
     def _send_user_details(self, chat_id: int, user_id: Optional[int], edit_msg_id: Optional[int] = None) -> None:
@@ -3597,8 +3847,8 @@ class FBLoginTelegramBot:
         wcfg = self.db.get_withdraw_config()
         kb_rows = []
         if wcfg.get("enabled", True) and any(wcfg.get(m, False) for m in ("bkash", "nagad", "binance")):
-            kb_rows.append([{"text": _to_bold_ui("WITHDRAW"), "callback_data": "usr_withdraw"}])
-        kb_rows.append([{"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"}])
+            kb_rows.append([{"text": _btn("💸", "WITHDRAW"), "callback_data": "usr_withdraw"}])
+        kb_rows.append([{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}])
         kb = {"inline_keyboard": kb_rows}
         text = "\n".join(lines)
         if edit_msg_id:
@@ -3716,7 +3966,7 @@ class FBLoginTelegramBot:
             f"<b>Series Rates ({html.escape(curr)}):</b> <code>1000={rates['1000']:.2f} | 615={rates['615']:.2f} | Other={rates['other']:.2f}</code>\n"
             f"<b>Proxies Loaded:</b> <code>{p_cnt}</code>"
         )
-        kb = {"inline_keyboard": [[{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}]]}
+        kb = {"inline_keyboard": [[{"text": _btn("🔙", "BACK"), "callback_data": "adm_home"}]]}
         if edit_msg_id:
             self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
         else:
@@ -3766,10 +4016,11 @@ class FBLoginTelegramBot:
                 f"<b>{u.get('success', 0)}/{u.get('total', 0)}</b> | <code>{status}</code>"
             )
             action_lbl = "UNBAN" if u.get("banned") else "BAN"
+            action_ico = "🔓" if u.get("banned") else "🚫"
             kb_rows.append(
                 [
-                    {"text": _to_bold_ui(f"VIEW {uid}"), "callback_data": f"adm_user_view:{uid}"},
-                    {"text": _to_bold_ui(f"{action_lbl} {uid}"), "callback_data": f"adm_toggle_ban:{uid}:{page}"},
+                    {"text": _btn("👁️", f"VIEW {uid}"), "callback_data": f"adm_user_view:{uid}"},
+                    {"text": _btn(action_ico, f"{action_lbl} {uid}"), "callback_data": f"adm_toggle_ban:{uid}:{page}"},
                 ]
             )
         if not users_sorted:
@@ -3777,13 +4028,13 @@ class FBLoginTelegramBot:
 
         nav_row = []
         if page > 0:
-            nav_row.append({"text": _to_bold_ui("PREV"), "callback_data": f"adm_users_page:{page - 1}"})
+            nav_row.append({"text": _btn("⬅️", "PREV"), "callback_data": f"adm_users_page:{page - 1}"})
         if page + 1 < total_pages:
-            nav_row.append({"text": _to_bold_ui("NEXT"), "callback_data": f"adm_users_page:{page + 1}"})
+            nav_row.append({"text": _btn("➡️", "NEXT"), "callback_data": f"adm_users_page:{page + 1}"})
         if nav_row:
             kb_rows.append(nav_row)
 
-        kb_rows.append([{"text": _to_bold_ui("BACK"), "callback_data": "adm_home"}])
+        kb_rows.append([{"text": _btn("🔙", "BACK"), "callback_data": "adm_home"}])
         text = "\n".join(lines)
         kb = {"inline_keyboard": kb_rows}
         if edit_msg_id:
@@ -3795,7 +4046,7 @@ class FBLoginTelegramBot:
         u = self.db.get_user(target_uid)
         if not u:
             text = "<b>USER NOT FOUND</b>"
-            kb = {"inline_keyboard": [[{"text": _to_bold_ui("BACK"), "callback_data": "adm_users"}]]}
+            kb = {"inline_keyboard": [[{"text": _btn("🔙", "BACK"), "callback_data": "adm_users"}]]}
             if edit_msg_id:
                 self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
             else:
@@ -3826,19 +4077,20 @@ class FBLoginTelegramBot:
             f"<b>Withdraw Requests:</b> <code>{len(wds)}</code>",
         ]
         ban_lbl = "UNBAN" if u.get("banned") else "BAN"
+        ban_ico = "🔓" if u.get("banned") else "🚫"
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": _to_bold_ui("ADD BALANCE"), "callback_data": f"adm_user_addbal:{uid}"},
-                    {"text": _to_bold_ui("DEDUCT BALANCE"), "callback_data": f"adm_user_subbal:{uid}"},
+                    {"text": _btn("➕", "ADD BALANCE"), "callback_data": f"adm_user_addbal:{uid}"},
+                    {"text": _btn("➖", "DEDUCT BALANCE"), "callback_data": f"adm_user_subbal:{uid}"},
                 ],
                 [
-                    {"text": _to_bold_ui("USER ACCOUNTS"), "callback_data": f"adm_user_accs:{uid}"},
-                    {"text": _to_bold_ui("USER LOGS"), "callback_data": f"adm_user_hist:{uid}"},
+                    {"text": _btn("💾", "USER ACCOUNTS"), "callback_data": f"adm_user_accs:{uid}"},
+                    {"text": _btn("📜", "USER LOGS"), "callback_data": f"adm_user_hist:{uid}"},
                 ],
                 [
-                    {"text": _to_bold_ui(ban_lbl), "callback_data": f"adm_user_ban:{uid}"},
-                    {"text": _to_bold_ui("BACK"), "callback_data": "adm_users"},
+                    {"text": _btn(ban_ico, ban_lbl), "callback_data": f"adm_user_ban:{uid}"},
+                    {"text": _btn("🔙", "BACK"), "callback_data": "adm_users"},
                 ],
             ]
         }
@@ -3858,7 +4110,7 @@ class FBLoginTelegramBot:
             lines.append(f"<code>{html.escape(str(a.get('uid', '')))}</code> | <b>{series}</b> | <b>{st}</b>")
         if not accs:
             lines.append("<b>NO ACCOUNTS SUBMITTED</b>")
-        kb = {"inline_keyboard": [[{"text": _to_bold_ui("BACK"), "callback_data": f"adm_user_view:{target_uid}"}]]}
+        kb = {"inline_keyboard": [[{"text": _btn("🔙", "BACK"), "callback_data": f"adm_user_view:{target_uid}"}]]}
         text = "\n".join(lines)
         if edit_msg_id:
             self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
@@ -3878,7 +4130,7 @@ class FBLoginTelegramBot:
         if not hist:
             lines.append("<b>NO RECORDS</b>")
         back_cb = f"adm_user_view:{user_filter}" if user_filter else "adm_home"
-        kb = {"inline_keyboard": [[{"text": _to_bold_ui("BACK"), "callback_data": back_cb}]]}
+        kb = {"inline_keyboard": [[{"text": _btn("🔙", "BACK"), "callback_data": back_cb}]]}
         text = "\n".join(lines)
         if edit_msg_id:
             self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
@@ -3935,18 +4187,18 @@ class FBLoginTelegramBot:
             kb = {
                 "inline_keyboard": [
                     [
-                        {"text": _to_bold_ui(f"EXPORT {ex_tag} TXT"), "callback_data": f"adm_export_txt{sfx}"},
-                        {"text": _to_bold_ui(f"EXPORT {ex_tag} XLSX"), "callback_data": f"adm_export_xlsx{sfx}"},
-                        {"text": _to_bold_ui(f"EXPORT {ex_tag} CSV"), "callback_data": f"adm_export_csv{sfx}"},
+                        {"text": _btn("📄", f"EXPORT {ex_tag} TXT"), "callback_data": f"adm_export_txt{sfx}"},
+                        {"text": _btn("📊", f"EXPORT {ex_tag} XLSX"), "callback_data": f"adm_export_xlsx{sfx}"},
+                        {"text": _btn("📑", f"EXPORT {ex_tag} CSV"), "callback_data": f"adm_export_csv{sfx}"},
                     ],
                     [
-                        {"text": _to_bold_ui("1000 SERIES"), "callback_data": "adm_saved_1000"},
-                        {"text": _to_bold_ui("615 SERIES"), "callback_data": "adm_saved_615"},
-                        {"text": _to_bold_ui("OTHER SERIES"), "callback_data": "adm_saved_other"},
+                        {"text": _btn("📂", "1000 SERIES"), "callback_data": "adm_saved_1000"},
+                        {"text": _btn("📂", "615 SERIES"), "callback_data": "adm_saved_615"},
+                        {"text": _btn("📂", "OTHER SERIES"), "callback_data": "adm_saved_other"},
                     ],
                     [
-                        {"text": _to_bold_ui("ALL ACCOUNTS"), "callback_data": "adm_saved_accs"},
-                        {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+                        {"text": _btn("💾", "ALL ACCOUNTS"), "callback_data": "adm_saved_accs"},
+                        {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
                     ],
                 ]
             }
@@ -3978,22 +4230,22 @@ class FBLoginTelegramBot:
             kb = {
                 "inline_keyboard": [
                     [
-                        {"text": _to_bold_ui(f"1000 ({len(accs_1000)})"), "callback_data": "adm_saved_1000"},
-                        {"text": _to_bold_ui(f"615 ({len(accs_615)})"), "callback_data": "adm_saved_615"},
-                        {"text": _to_bold_ui(f"OTHER ({len(accs_other)})"), "callback_data": "adm_saved_other"},
+                        {"text": _btn("📂", f"1000 ({len(accs_1000)})"), "callback_data": "adm_saved_1000"},
+                        {"text": _btn("📂", f"615 ({len(accs_615)})"), "callback_data": "adm_saved_615"},
+                        {"text": _btn("📂", f"OTHER ({len(accs_other)})"), "callback_data": "adm_saved_other"},
                     ],
                     [
-                        {"text": _to_bold_ui(f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
-                        {"text": _to_bold_ui("SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
+                        {"text": _btn("🔐", f"2FA : {twofa_lbl}"), "callback_data": "adm_toggle_2fa"},
+                        {"text": _btn("🔑", "SET TARGET PASS"), "callback_data": "adm_set_target_pwd"},
                     ],
                     [
-                        {"text": _to_bold_ui("EXPORT TXT"), "callback_data": "adm_export_txt"},
-                        {"text": _to_bold_ui("EXPORT XLSX"), "callback_data": "adm_export_xlsx"},
-                        {"text": _to_bold_ui("EXPORT CSV"), "callback_data": "adm_export_csv"},
+                        {"text": _btn("📄", "EXPORT TXT"), "callback_data": "adm_export_txt"},
+                        {"text": _btn("📊", "EXPORT XLSX"), "callback_data": "adm_export_xlsx"},
+                        {"text": _btn("📑", "EXPORT CSV"), "callback_data": "adm_export_csv"},
                     ],
                     [
-                        {"text": _to_bold_ui("CLEAR ACCOUNTS"), "callback_data": "adm_clear_saved"},
-                        {"text": _to_bold_ui("BACK"), "callback_data": "adm_home"},
+                        {"text": _btn("🗑️", "CLEAR ACCOUNTS"), "callback_data": "adm_clear_saved"},
+                        {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
                     ],
                 ]
             }
@@ -4342,7 +4594,7 @@ class FBLoginTelegramBot:
         if len(due) > 10:
             lines.append(f"<b>+{len(due) - 10} more</b>")
         msg_txt = "\n".join(lines)
-        kb = {"inline_keyboard": [[{"text": _to_bold_ui("OPEN REPORT SYSTEM"), "callback_data": "adm_reports"}]]}
+        kb = {"inline_keyboard": [[{"text": _btn("📋", "OPEN REPORT SYSTEM"), "callback_data": "adm_reports"}]]}
         for sid in self._staff_ids():
             try:
                 self.api.send_message(sid, msg_txt, reply_markup=kb)
@@ -4365,8 +4617,8 @@ class FBLoginTelegramBot:
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": _to_bold_ui("REFRESH"), "callback_data": "refresh_2fa"},
-                    {"text": _to_bold_ui("CLOSE"), "callback_data": "close_msg"},
+                    {"text": _btn("🔄", "REFRESH"), "callback_data": "refresh_2fa"},
+                    {"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"},
                 ]
             ]
         }
@@ -4438,10 +4690,15 @@ class FBLoginTelegramBot:
                 return None
             return build_proxy_for_account(entry, uid, auto_country=auto_country)
 
+        _last_edit_ts = [0.0]
+
         def on_status(msg: str) -> None:
             job_info["last_status"] = msg
             msg_id = job_info.get("status_msg_id")
-            if msg_id:
+            now_m = time.monotonic()
+            is_priority = any(k in msg for k in ("Holding proxy", "Login Success", "Password changed", "REJECTED", "Completed"))
+            if msg_id and (is_priority or now_m - _last_edit_ts[0] >= 0.85):
+                _last_edit_ts[0] = now_m
                 try:
                     self.api.edit_message_text(
                         chat_id,
@@ -5212,8 +5469,8 @@ class FBLoginTelegramBot:
                 return
             if data == "adm_proxy_warmup":
                 cfg = self.db.get_proxy_config()
-                cur = int(cfg.get("warmup_seconds", 7))
-                nxt = 5 if cur >= 10 else (7 if cur < 7 else 10)
+                cur = int(cfg.get("warmup_seconds", 5))
+                nxt = 5 if cur < 5 else (7 if cur == 5 else (10 if cur == 7 else 3))
                 self.db.update_proxy_flag("warmup_seconds", nxt)
                 self.api.answer_callback_query(cq_id, f"Warmup {nxt}s")
                 self._send_admin_proxy(chat_id, edit_msg_id=msg_id)
@@ -5259,8 +5516,8 @@ class FBLoginTelegramBot:
                     lines.append(f"<b>+{len(results) - 20} more</b>")
                 kb_rows = []
                 if dead_cnt > 0:
-                    kb_rows.append([{"text": _to_bold_ui(f"REMOVE DEAD ({dead_cnt})"), "callback_data": "adm_proxy_prune"}])
-                kb_rows.append([{"text": _to_bold_ui("BACK"), "callback_data": "adm_proxy"}])
+                    kb_rows.append([{"text": _btn("🧹", f"REMOVE DEAD ({dead_cnt})"), "callback_data": "adm_proxy_prune"}])
+                kb_rows.append([{"text": _btn("🔙", "BACK"), "callback_data": "adm_proxy"}])
                 self.api.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": kb_rows})
                 return
             if data == "adm_proxy_prune":
@@ -5744,7 +6001,7 @@ class FBLoginTelegramBot:
         self._start_health_server()
         me = self.api.get_me()
         username = me.get("username", "unknown")
-        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "32")))
+        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "48")))
         print(f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...")
         offset: Optional[int] = None
         stop_bg = threading.Event()
