@@ -1,0 +1,4 @@
+# FB OTP SEL - MASTER DATA FILE (AUTO-SYNCED)
+# Total Users: 0 | Global Proxies: 0 | Custom User Proxy Pools: 0
+# Saved Accounts: 0 (1000: 0 | 615: 0 | Other: 0 | 2FA ON: 0)
+# Format: UID|FB_UID|PASSWORD|2FA_SECRET|COOKIES|SERIES|COUNTRY|PROXY|USER_ID|STATUS|TIME

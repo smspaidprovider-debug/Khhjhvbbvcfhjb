@@ -42,8 +42,10 @@ except ImportError:
 
 DEFAULT_ADMIN_IDS = {7831629041}
 DATA_FILE = Path(__file__).resolve().parent / "bot_data.json"
-MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "15")))
+MASTER_DATA_FILE = Path(__file__).resolve().parent / "bot_all_data.txt"
+MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "25")))
 _BROWSER_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_BROWSERS)
+_CHROMEDRIVER_INIT_LOCK = threading.Lock()
 
 
 def extract_fb_uid(uid: str, cookies: str = "") -> str:
@@ -93,6 +95,7 @@ class BotDatabase:
                 "proxies": [],  # list of {"host": ..., "port": ..., "username": ..., "password": ...}
                 "rr_index": 0,
             },
+            "user_proxies": {},  # str(user_id) -> {"enabled": True, "auto_country": True, "proxies": [...], "rr_index": 0}
             "target_password": "NewSecurePassword99!",
             "auto_2fa": False,
             "sub_admins": [],  # list of int user IDs
@@ -126,6 +129,10 @@ class BotDatabase:
             "settings": {},  # str(chat_id) -> {"headless", "auto_close", "auto_screenshot"}
         }
         self._load()
+        master_path = self.path.with_name(MASTER_DATA_FILE.name)
+        if not master_path.is_file():
+            with self._lock:
+                self._sync_master_data_file()
 
     def _load(self) -> None:
         if not self.path.is_file():
@@ -135,6 +142,7 @@ class BotDatabase:
             if isinstance(loaded, dict):
                 for key in (
                     "proxy",
+                    "user_proxies",
                     "target_password",
                     "auto_2fa",
                     "sub_admins",
@@ -155,6 +163,58 @@ class BotDatabase:
         except Exception:
             pass
 
+    def _format_master_data_text(self) -> str:
+        accs = self.data.get("accounts_db") or []
+        users = self.data.get("users") or {}
+        global_proxies = (self.data.get("proxy") or {}).get("proxies") or []
+        user_proxy_pools = sum(
+            1 for up in (self.data.get("user_proxies") or {}).values() if isinstance(up, dict) and (up.get("proxies") or [])
+        )
+        c1000 = sum(1 for a in accs if a.get("uid_series") == "1000")
+        c615 = sum(1 for a in accs if a.get("uid_series") == "615")
+        cother = len(accs) - c1000 - c615
+        c2fa = sum(1 for a in accs if str(a.get("secret_key") or "").strip())
+
+        lines = [
+            "# FB OTP SEL - MASTER DATA FILE (AUTO-SYNCED)",
+            f"# Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"# Total Users: {len(users)} | Global Proxies: {len(global_proxies)} | Custom User Proxy Pools: {user_proxy_pools}",
+            f"# Saved Accounts: {len(accs)} (1000: {c1000} | 615: {c615} | Other: {cother} | 2FA ON: {c2fa})",
+            "# Format: UID|FB_UID|PASSWORD|2FA_SECRET|COOKIES|SERIES|COUNTRY|PROXY|USER_ID|STATUS|TIME",
+        ]
+
+        def _clean_field(v: Any) -> str:
+            return str(v or "").replace("\r", " ").replace("\n", " ").replace("|", "/").strip()
+
+        for a in accs:
+            uid_v = _clean_field(a.get("uid", ""))
+            fb_uid_v = _clean_field(a.get("fb_uid") or extract_fb_uid(str(a.get("uid", "")), str(a.get("cookies", ""))))
+            pw_v = _clean_field(a.get("pw", ""))
+            sec_v = _clean_field(a.get("secret_key", ""))
+            cks_v = _clean_field(a.get("cookies", ""))
+            ser_v = _clean_field(a.get("uid_series") or classify_uid_series(uid_v, cks_v, fb_uid_v))
+            cc_v = _clean_field(a.get("country", ""))
+            prx_v = _clean_field(a.get("proxy", ""))
+            owner_v = _clean_field(a.get("user_id", ""))
+            st_v = _clean_field(a.get("status", "pending_report"))
+            tm_v = _clean_field(a.get("time", ""))
+            lines.append(f"{uid_v}|{fb_uid_v}|{pw_v}|{sec_v}|{cks_v}|{ser_v}|{cc_v}|{prx_v}|{owner_v}|{st_v}|{tm_v}")
+        return "\n".join(lines) + "\n"
+
+    def _sync_master_data_file(self) -> None:
+        try:
+            master_path = self.path.with_name(MASTER_DATA_FILE.name)
+            tmp_m = master_path.with_name(f".{master_path.name}.{threading.get_ident()}.tmp")
+            tmp_m.write_text(self._format_master_data_text(), encoding="utf-8")
+            tmp_m.replace(master_path)
+        except Exception:
+            pass
+
+    def export_master_data_bytes(self) -> bytes:
+        with self._lock:
+            self._sync_master_data_file()
+            return self._format_master_data_text().encode("utf-8")
+
     def _save(self) -> None:
         try:
             tmp = self.path.with_name(f".{self.path.name}.{threading.get_ident()}.tmp")
@@ -162,6 +222,7 @@ class BotDatabase:
             tmp.replace(self.path)
         except Exception:
             pass
+        self._sync_master_data_file()
 
     def _ensure_user_wallet_fields(self, rec: Dict[str, Any]) -> None:
         rec.setdefault("balance", 0.0)
@@ -493,20 +554,26 @@ class BotDatabase:
             uid_norm = self._norm_uid(uid_raw)
             existing = next((x for x in lst if self._norm_uid(x.get("uid", "")) == uid_norm), None)
             if existing:
-                # Preserve verified status if already verified; otherwise refresh login info
+                # Preserve verified status if already verified; otherwise refresh full login info
                 if existing.get("status") != "good_verified":
                     existing.update(rec)
                 else:
                     existing["pw"] = rec.get("pw", existing.get("pw"))
+                    existing["pw_changed"] = rec.get("pw_changed", existing.get("pw_changed", False))
                     existing["cookies"] = rec.get("cookies", existing.get("cookies"))
+                    existing["secret_key"] = rec.get("secret_key", existing.get("secret_key", ""))
+                    existing["2fa_enabled"] = rec.get("2fa_enabled", existing.get("2fa_enabled", False))
                     existing["fb_uid"] = resolved_fb_uid
                     existing["uid_series"] = resolved_series
+                    existing["country"] = rec.get("country", existing.get("country", ""))
+                    existing["proxy"] = rec.get("proxy", existing.get("proxy", ""))
+                    existing["time"] = rec.get("time", existing.get("time", ""))
                 saved_ref = dict(existing)
             else:
                 lst.append(rec)
                 saved_ref = dict(rec)
-            if len(lst) > 3000:
-                self.data["accounts_db"] = lst[-3000:]
+            if len(lst) > 10000:
+                self.data["accounts_db"] = lst[-10000:]
             self._save()
             return saved_ref
 
@@ -797,6 +864,70 @@ class BotDatabase:
             self.data["proxy"]["rr_index"] = (idx + 1) % len(proxies)
             return dict(proxies[idx])
 
+    # --- Per-User Custom Proxy Pool ---
+    def get_user_proxy_config(self, user_id: int) -> Dict[str, Any]:
+        key = str(user_id)
+        with self._lock:
+            ups = self.data.setdefault("user_proxies", {})
+            cfg = ups.get(key)
+            if not isinstance(cfg, dict):
+                return {"enabled": True, "auto_country": True, "proxies": [], "rr_index": 0}
+            return {
+                "enabled": bool(cfg.get("enabled", True)),
+                "auto_country": bool(cfg.get("auto_country", True)),
+                "proxies": [dict(p) for p in (cfg.get("proxies") or [])],
+                "rr_index": int(cfg.get("rr_index", 0)),
+            }
+
+    def set_user_proxies(self, user_id: int, proxies: List[Dict[str, str]]) -> None:
+        key = str(user_id)
+        with self._lock:
+            ups = self.data.setdefault("user_proxies", {})
+            cur = ups.get(key) if isinstance(ups.get(key), dict) else {}
+            ups[key] = {
+                "enabled": True,
+                "auto_country": bool(cur.get("auto_country", True)),
+                "proxies": proxies,
+                "rr_index": 0,
+            }
+            self._save()
+
+    def clear_user_proxies(self, user_id: int) -> None:
+        key = str(user_id)
+        with self._lock:
+            ups = self.data.setdefault("user_proxies", {})
+            cur = ups.get(key) if isinstance(ups.get(key), dict) else {}
+            ups[key] = {
+                "enabled": bool(cur.get("enabled", True)),
+                "auto_country": bool(cur.get("auto_country", True)),
+                "proxies": [],
+                "rr_index": 0,
+            }
+            self._save()
+
+    def update_user_proxy_flag(self, user_id: int, field: str, value: Any) -> Dict[str, Any]:
+        key = str(user_id)
+        with self._lock:
+            ups = self.data.setdefault("user_proxies", {})
+            cur = ups.setdefault(key, {"enabled": True, "auto_country": True, "proxies": [], "rr_index": 0})
+            cur[field] = value
+            self._save()
+            return json.loads(json.dumps(cur))
+
+    def next_user_proxy_entry(self, user_id: int) -> Optional[Dict[str, str]]:
+        key = str(user_id)
+        with self._lock:
+            ups = self.data.get("user_proxies") or {}
+            cur = ups.get(key)
+            if not isinstance(cur, dict) or not cur.get("enabled", True):
+                return None
+            proxies = cur.get("proxies") or []
+            if not proxies:
+                return None
+            idx = int(cur.get("rr_index", 0)) % len(proxies)
+            cur["rr_index"] = (idx + 1) % len(proxies)
+            return dict(proxies[idx])
+
     def record_login(self, user_id: int, account_uid: str, success: bool, detail: str, proxy_label: str) -> None:
         with self._lock:
             u = self.data["users"].get(str(user_id))
@@ -817,8 +948,8 @@ class BotDatabase:
                     "proxy": proxy_label,
                 }
             )
-            if len(self.data["history"]) > 200:
-                self.data["history"] = self.data["history"][-200:]
+            if len(self.data["history"]) > 500:
+                self.data["history"] = self.data["history"][-500:]
             self._save()
 
     def get_history(self, limit: int = 15, user_id: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -1547,7 +1678,9 @@ class LoginSessionController:
         self.next_event = threading.Event()
         self._lock = threading.Lock()
         self._driver = None
+        self._drivers: List[Any] = []
         self.current_index = 0
+        self.completed_count = 0
         self.total = 0
         self.current_uid = ""
         self.running = False
@@ -1555,16 +1688,37 @@ class LoginSessionController:
     def set_driver(self, driver) -> None:
         with self._lock:
             self._driver = driver
+            if driver is not None and driver not in self._drivers:
+                self._drivers.append(driver)
+
+    def unregister_driver(self, driver) -> None:
+        with self._lock:
+            if driver in self._drivers:
+                self._drivers.remove(driver)
+            if self._driver is driver:
+                self._driver = self._drivers[-1] if self._drivers else None
+
+    def mark_done(self) -> int:
+        with self._lock:
+            self.completed_count += 1
+            if self.completed_count > self.current_index:
+                self.current_index = self.completed_count
+            return self.completed_count
 
     def get_driver(self):
         with self._lock:
-            return self._driver
+            if self._driver is not None:
+                return self._driver
+            return self._drivers[-1] if self._drivers else None
 
     def stop(self) -> None:
         self.stop_event.set()
         self.next_event.set()
-        drv = self.get_driver()
-        if drv is not None:
+        with self._lock:
+            drvs = list(self._drivers)
+            if self._driver is not None and self._driver not in drvs:
+                drvs.append(self._driver)
+        for drv in drvs:
             try:
                 drv.quit()
             except Exception:
@@ -1901,30 +2055,32 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 time.sleep(0.5)
 
         total = len(accounts)
-        driver_bin = ""
-        for cand_driver in (
-            os.environ.get("CHROMEDRIVER_PATH", "").strip(),
-            shutil.which("chromedriver") or "",
-            "/usr/bin/chromedriver",
-            "/usr/lib/chromium/chromedriver",
-        ):
-            if cand_driver and Path(cand_driver).is_file():
-                driver_bin = cand_driver
-                break
-        try:
-            service = Service(driver_bin) if driver_bin else Service(ChromeDriverManager().install())
-        except Exception as e:
-            log_debug(f"ChromeDriverManager failed: {traceback.format_exc()}")
-            notify(f"ChromeDriver setup failed: {e}")
-            return
+        effective_headless_global = bool(
+            headless or (sys.platform.startswith("linux") and not os.environ.get("DISPLAY"))
+        )
+        with _CHROMEDRIVER_INIT_LOCK:
+            resolved_driver_bin = ""
+            for cand_driver in (
+                os.environ.get("CHROMEDRIVER_PATH", "").strip(),
+                shutil.which("chromedriver") or "",
+                "/usr/bin/chromedriver",
+                "/usr/lib/chromium/chromedriver",
+            ):
+                if cand_driver and Path(cand_driver).is_file():
+                    resolved_driver_bin = cand_driver
+                    break
+            if not resolved_driver_bin:
+                try:
+                    resolved_driver_bin = ChromeDriverManager().install()
+                except Exception as e:
+                    log_debug(f"ChromeDriverManager failed: {traceback.format_exc()}")
+                    notify(f"ChromeDriver setup failed: {e}")
+                    return
 
-        for idx, acc in enumerate(accounts, start=1):
+        def _process_one(idx: int, acc: Dict[str, str]) -> None:
             if ctrl.stop_event.is_set():
-                notify("Automation stopped.")
-                break
+                return
 
-            ctrl.next_event.clear()
-            ctrl.current_index = idx
             uid = acc.get("uid", "")
             pw = acc.get("pw", "")
             secret_key = acc.get("secret_key", "")
@@ -1941,7 +2097,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         on_login_result(acc, False, "Proxy Not Configured", "none")
                     except Exception:
                         pass
-                continue
+                ctrl.mark_done()
+                return
 
             proxy_label = "DIRECT"
             verified_ip = ""
@@ -2005,7 +2162,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             )
                         except Exception:
                             pass
-                    continue
+                    ctrl.mark_done()
+                    return
 
                 verified_ip = geo_info.get("ip", "")
                 verified_cc = (geo_info.get("country") or proxy_info.get("country") or "auto").upper()
@@ -2296,7 +2454,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 else:
                     options.add_argument("--disable-features=TranslateUI")
 
-                driver = webdriver.Chrome(service=service, options=options)
+                local_service = Service(resolved_driver_bin) if resolved_driver_bin else Service()
+                driver = webdriver.Chrome(service=local_service, options=options)
                 try:
                     driver.set_page_load_timeout(18)
                 except Exception:
@@ -2612,7 +2771,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                     cks_now = driver.get_cookies()
                                     if any(c.get("name") == "c_user" and c.get("value") for c in cks_now):
                                         has_c_user = True
-                                        break
+                                        if "/recover/" not in cur_post_url and "new password" not in pg_post and find_otp_field(driver) is None:
+                                            break
                                 except Exception:
                                     pass
                     elif is_browser_open(driver) and not ctrl.stop_event.is_set() and not ctrl.next_event.is_set():
@@ -3003,7 +3163,19 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
 
                 if login_ok:
                     try:
-                        cks = driver.get_cookies()
+                        cks = driver.get_cookies() or []
+                        if not any(c.get("name") == "c_user" and c.get("value") for c in cks):
+                            try:
+                                driver.get("https://www.facebook.com/")
+                                time.sleep(0.35)
+                                fb_cks = driver.get_cookies() or []
+                                merged = {c["name"]: c for c in cks if c.get("name") and c.get("value")}
+                                for c in fb_cks:
+                                    if c.get("name") and c.get("value"):
+                                        merged[c["name"]] = c
+                                cks = list(merged.values())
+                            except Exception:
+                                pass
                         cookie_pairs = [f"{c['name']}={c['value']}" for c in cks if c.get("name") and c.get("value")]
                         acc["cookies"] = "; ".join(cookie_pairs)
                     except Exception:
@@ -3031,7 +3203,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         pass
 
                 if on_screenshot and is_browser_open(driver):
-                    png = ctrl.capture_screenshot()
+                    try:
+                        png = driver.get_screenshot_as_png()
+                    except Exception:
+                        png = None
                     if png:
                         try:
                             on_screenshot(png, f"[{idx}/{total}] {uid} | {proxy_label}")
@@ -3045,9 +3220,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         driver.quit()
                     except Exception:
                         pass
+                    ctrl.unregister_driver(driver)
                     driver = None
-                    ctrl.set_driver(None)
-                    continue
+                    return
 
                 if idx < total:
                     notify(f"[{idx}/{total}] Done. Close browser or press NEXT for {idx + 1}/{total}.")
@@ -3069,7 +3244,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     except Exception:
                         pass
                 if on_screenshot and driver is not None and is_browser_open(driver):
-                    png = ctrl.capture_screenshot()
+                    try:
+                        png = driver.get_screenshot_as_png()
+                    except Exception:
+                        png = None
                     if png:
                         try:
                             on_screenshot(png, f"[{idx}/{total}] Error: {uid}")
@@ -3083,13 +3261,33 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         driver.quit()
                     except Exception:
                         pass
-                ctrl.set_driver(None)
+                    ctrl.unregister_driver(driver)
                 if ext_dir:
                     shutil.rmtree(ext_dir, ignore_errors=True)
                 if profile_dir:
                     shutil.rmtree(profile_dir, ignore_errors=True)
                 if browser_slot_acquired:
                     _BROWSER_SEMAPHORE.release()
+                ctrl.mark_done()
+
+        use_parallel = total > 1 and (auto_close_after_submit or effective_headless_global)
+        if use_parallel:
+            max_workers = min(total, MAX_CONCURRENT_BROWSERS)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as batch_pool:
+                futs = [batch_pool.submit(_process_one, idx, acc) for idx, acc in enumerate(accounts, start=1)]
+                for fut in concurrent.futures.as_completed(futs):
+                    try:
+                        fut.result()
+                    except Exception as exc:
+                        log_debug(f"Parallel batch worker error: {exc}")
+        else:
+            for idx, acc in enumerate(accounts, start=1):
+                if ctrl.stop_event.is_set():
+                    notify("Automation stopped.")
+                    break
+                ctrl.next_event.clear()
+                ctrl.current_index = idx
+                _process_one(idx, acc)
 
         if not ctrl.stop_event.is_set():
             notify(f"Completed processing {total} account(s).")
@@ -3111,7 +3309,7 @@ class TelegramAPI:
         if _requests is not None:
             self._session = _requests.Session()
             if _HTTPAdapter is not None:
-                adapter = _HTTPAdapter(pool_connections=128, pool_maxsize=128)
+                adapter = _HTTPAdapter(pool_connections=256, pool_maxsize=256)
                 self._session.mount("https://", adapter)
                 self._session.mount("http://", adapter)
 
@@ -3344,6 +3542,7 @@ BTN_MY_DETAILS = _btn("👤", "MY DETAILS")
 BTN_STATUS = _btn("📡", "STATUS")
 BTN_WALLET = _btn("💰", "WALLET")
 BTN_MY_REPORTS = _btn("📊", "MY REPORTS")
+BTN_MY_PROXY = _btn("🌐", "MY PROXY")
 BTN_SETTINGS = _btn("⚙️", "SETTINGS")
 BTN_FORMATS = _btn("📄", "FORMATS")
 BTN_ADMIN_PANEL = _btn("👑", "ADMIN PANEL")
@@ -3354,11 +3553,11 @@ def main_reply_keyboard(is_admin: bool = False) -> Dict[str, Any]:
         [{"text": BTN_FB_OTP_SEL}],
         [{"text": BTN_GEN_2FA}, {"text": BTN_MY_DETAILS}],
         [{"text": BTN_WALLET}, {"text": BTN_MY_REPORTS}],
-        [{"text": BTN_STATUS}, {"text": BTN_SETTINGS}],
-        [{"text": BTN_FORMATS}],
+        [{"text": BTN_MY_PROXY}, {"text": BTN_SETTINGS}],
+        [{"text": BTN_STATUS}, {"text": BTN_FORMATS}],
     ]
     if is_admin:
-        rows[-1].append({"text": BTN_ADMIN_PANEL})
+        rows[-1] = [{"text": BTN_STATUS}, {"text": BTN_FORMATS}, {"text": BTN_ADMIN_PANEL}]
     return {
         "keyboard": rows,
         "resize_keyboard": True,
@@ -3420,6 +3619,29 @@ def settings_keyboard(settings: Dict[str, Any]) -> Dict[str, Any]:
             [{"text": _btn("🌐", f"BROWSER : {browser_lbl}"), "callback_data": "set_toggle_headless"}],
             [{"text": _btn("🔒", f"AUTO CLOSE : {close_lbl}"), "callback_data": "set_toggle_autoclose"}],
             [{"text": _btn("📸", f"SCREENSHOT : {shot_lbl}"), "callback_data": "set_toggle_screenshot"}],
+            [{"text": _btn("🛡️", "MY PROXY SETUP"), "callback_data": "usr_proxy"}],
+            [{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}],
+        ]
+    }
+
+
+def user_proxy_keyboard(u_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    use_lbl = "ON" if u_cfg.get("enabled", True) else "OFF"
+    auto_c = "ON" if u_cfg.get("auto_country", True) else "OFF"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": _btn("➕", "SET MY PROXY"), "callback_data": "usr_proxy_set"},
+                {"text": _btn("🧪", "TEST MY PROXY"), "callback_data": "usr_proxy_test"},
+            ],
+            [
+                {"text": _btn("⚡", f"USE MY PROXY : {use_lbl}"), "callback_data": "usr_proxy_toggle"},
+                {"text": _btn("🌍", f"AUTO COUNTRY : {auto_c}"), "callback_data": "usr_proxy_country"},
+            ],
+            [
+                {"text": _btn("🧹", "REMOVE DEAD"), "callback_data": "usr_proxy_prune"},
+                {"text": _btn("🗑️", "CLEAR MY PROXY"), "callback_data": "usr_proxy_clear"},
+            ],
             [{"text": _btn("❌", "CLOSE"), "callback_data": "close_msg"}],
         ]
     }
@@ -3580,11 +3802,14 @@ def admin_bot_control_keyboard(bcfg: Dict[str, Any], auto_2fa: bool, target_pwd:
                 {"text": _btn("🎧", f"SUPPORT : {sup_set}"), "callback_data": "adm_ctrl_support"},
             ],
             [
-                {"text": _btn("💾", "BACKUP DATA"), "callback_data": "adm_backup_db"},
-                {"text": _btn("🗑️", "CLEAR HISTORY"), "callback_data": "adm_clear_hist"},
+                {"text": _btn("💾", "BACKUP JSON"), "callback_data": "adm_backup_db"},
+                {"text": _btn("📦", "MASTER DATA FILE"), "callback_data": "adm_export_master"},
             ],
             [
+                {"text": _btn("🗑️", "CLEAR HISTORY"), "callback_data": "adm_clear_hist"},
                 {"text": _btn("🧹", "CLEAR DEBUG LOG"), "callback_data": "adm_clear_logs"},
+            ],
+            [
                 {"text": _btn("🔙", "BACK"), "callback_data": "adm_home"},
             ],
         ]
@@ -3824,6 +4049,36 @@ class FBLoginTelegramBot:
             f"<b>Screenshot:</b> <code>{'ON' if s['auto_screenshot'] else 'OFF'}</code>"
         )
         kb = settings_keyboard(s)
+        if edit_msg_id:
+            self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
+        else:
+            self.api.send_message(chat_id, text, reply_markup=kb)
+
+    def _send_user_proxy(self, chat_id: int, user_id: Optional[int], edit_msg_id: Optional[int] = None) -> None:
+        uid = int(user_id or chat_id)
+        u_cfg = self.db.get_user_proxy_config(uid)
+        u_proxies = u_cfg.get("proxies") or []
+        g_cfg = self.db.get_proxy_config()
+        g_proxies = g_cfg.get("proxies") or []
+
+        if u_proxies:
+            first = u_proxies[0]
+            pool_lbl = f"{first['host']}:{first['port']} ({len(u_proxies)} total)"
+            mode_lbl = "ACTIVE (MY PROXY)" if u_cfg.get("enabled", True) else "PAUSED (USING GLOBAL)"
+        else:
+            pool_lbl = "NONE"
+            mode_lbl = f"GLOBAL FALLBACK ({len(g_proxies)} Global Proxies)" if g_proxies else "NO PROXY CONFIGURED"
+
+        text = (
+            "<b>MY PROXY SETUP</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            f"<b>My Pool:</b> <code>{html.escape(pool_lbl)}</code>\n"
+            f"<b>Active Mode:</b> <code>{html.escape(mode_lbl)}</code>\n"
+            f"<b>Auto Country:</b> <code>{'ON' if u_cfg.get('auto_country', True) else 'OFF'}</code>\n"
+            f"<b>Global Pool:</b> <code>{len(g_proxies)} proxies</code>\n"
+            "<b>Add your own proxies or fallback to Global Pool automatically.</b>"
+        )
+        kb = user_proxy_keyboard(u_cfg)
         if edit_msg_id:
             self.api.edit_message_text(chat_id, edit_msg_id, text, reply_markup=kb)
         else:
@@ -4327,9 +4582,10 @@ class FBLoginTelegramBot:
                 ]
             }
         else:
+            c_2fa = sum(1 for a in all_accs if str(a.get("secret_key") or "").strip())
             lines = [
                 f"<b>SAVED ACCOUNTS ({len(all_accs)})</b>\n━━━━━━━━━━━━━━",
-                f"<b>Target Pass:</b> <code>{html.escape(target_pwd)}</code> | <b>Auto 2FA:</b> <code>{twofa_lbl}</code>",
+                f"<b>Target Pass:</b> <code>{html.escape(target_pwd)}</code> | <b>Auto 2FA:</b> <code>{twofa_lbl}</code> (<b>2FA Saved:</b> <code>{c_2fa}</code>)",
                 f"<b>1000 Series:</b> <code>{len(accs_1000)}</code> | <b>615 Series:</b> <code>{len(accs_615)}</code> | <b>Other:</b> <code>{len(accs_other)}</code>",
                 "\n<b>[ 1000 SERIES ]</b>",
             ]
@@ -4366,6 +4622,9 @@ class FBLoginTelegramBot:
                         {"text": _btn("📄", "EXPORT TXT"), "callback_data": "adm_export_txt"},
                         {"text": _btn("📊", "EXPORT XLSX"), "callback_data": "adm_export_xlsx"},
                         {"text": _btn("📑", "EXPORT CSV"), "callback_data": "adm_export_csv"},
+                    ],
+                    [
+                        {"text": _btn("📦", "MASTER DATA FILE"), "callback_data": "adm_export_master"},
                     ],
                     [
                         {"text": _btn("🗑️", "CLEAR ACCOUNTS"), "callback_data": "adm_clear_saved"},
@@ -4761,10 +5020,18 @@ class FBLoginTelegramBot:
     ) -> None:
         proxy_cfg = self.db.get_proxy_config()
         bcfg = self.db.get_bot_config()
-        proxies = proxy_cfg.get("proxies") or []
+        global_proxies = proxy_cfg.get("proxies") or []
         mandatory = bool(proxy_cfg.get("mandatory", True))
-        auto_country = bool(proxy_cfg.get("auto_country", True))
+        global_auto_country = bool(proxy_cfg.get("auto_country", True))
         warmup_secs = int(proxy_cfg.get("warmup_seconds", 3))
+
+        u_proxy_cfg = self.db.get_user_proxy_config(user_id)
+        u_proxies = u_proxy_cfg.get("proxies") or []
+        use_user_proxy = bool(u_proxy_cfg.get("enabled", True) and u_proxies)
+        active_proxies = u_proxies if use_user_proxy else global_proxies
+        active_auto_country = bool(u_proxy_cfg.get("auto_country", True)) if use_user_proxy else global_auto_country
+        proxy_source_lbl = "MY PROXY" if use_user_proxy else ("GLOBAL" if global_proxies else "DIRECT")
+
         target_pwd_val = self.db.get_target_password()
         auto_2fa_val = self.db.get_auto_2fa()
         req_pw_change = bool(bcfg.get("require_pw_change", True))
@@ -4772,10 +5039,10 @@ class FBLoginTelegramBot:
         rates_map = self.db.get_series_rates()
         curr = self.db.get_report_config().get("currency", "TK")
 
-        if mandatory and not proxies:
+        if mandatory and not active_proxies:
             self.api.send_message(
                 chat_id,
-                "<b>PROXY REQUIRED</b>\n━━━━━━━━━━━━━━\n<b>Proxy is not configured by Admin.</b>",
+                "<b>PROXY REQUIRED</b>\n━━━━━━━━━━━━━━\n<b>No active proxy found. Add your own in MY PROXY (/proxy) or contact Admin.</b>",
             )
             return
 
@@ -4797,7 +5064,7 @@ class FBLoginTelegramBot:
             ctrl = LoginSessionController()
             status_msg = self.api.send_message(
                 chat_id,
-                f"<b>RUNNING ({len(accounts)})</b>\n━━━━━━━━━━━━━━\n<b>Mode:</b> <code>{'HEADLESS' if headless else 'VISIBLE'}</code> | <b>Proxy:</b> <code>{'ON' if proxies else 'DIRECT'}</code> | <b>2FA:</b> <code>{'ON' if auto_2fa_val else 'OFF'}</code>",
+                f"<b>RUNNING ({len(accounts)})</b>\n━━━━━━━━━━━━━━\n<b>Mode:</b> <code>{'HEADLESS' if headless else 'VISIBLE'}</code> | <b>Proxy:</b> <code>{proxy_source_lbl} ({len(active_proxies)})</code> | <b>2FA:</b> <code>{'ON' if auto_2fa_val else 'OFF'}</code>",
                 reply_markup=active_job_keyboard(),
             )
             job_info = {
@@ -4809,29 +5076,38 @@ class FBLoginTelegramBot:
             self.active_jobs[chat_id] = job_info
 
         def resolve_proxy(uid: str) -> Optional[Dict[str, str]]:
+            if use_user_proxy:
+                entry = self.db.next_user_proxy_entry(user_id)
+                if entry:
+                    return build_proxy_for_account(entry, uid, auto_country=active_auto_country)
             entry = self.db.next_proxy_entry()
             if not entry:
                 return None
-            return build_proxy_for_account(entry, uid, auto_country=auto_country)
+            return build_proxy_for_account(entry, uid, auto_country=global_auto_country)
 
         _last_edit_ts = [0.0]
+        _edit_lock = threading.Lock()
 
         def on_status(msg: str) -> None:
             job_info["last_status"] = msg
             msg_id = job_info.get("status_msg_id")
+            if not msg_id:
+                return
             now_m = time.monotonic()
             is_priority = any(k in msg for k in ("Holding proxy", "Login Success", "Password changed", "REJECTED", "Completed"))
-            if msg_id and (is_priority or now_m - _last_edit_ts[0] >= 0.85):
+            with _edit_lock:
+                if not is_priority and (now_m - _last_edit_ts[0] < 0.85):
+                    return
                 _last_edit_ts[0] = now_m
-                try:
-                    self.api.edit_message_text(
-                        chat_id,
-                        msg_id,
-                        f"<b>RUNNING</b>\n━━━━━━━━━━━━━━\n<code>{html.escape(msg)}</code>",
-                        reply_markup=active_job_keyboard(),
-                    )
-                except Exception:
-                    pass
+            try:
+                self.api.edit_message_text(
+                    chat_id,
+                    msg_id,
+                    f"<b>RUNNING</b>\n━━━━━━━━━━━━━━\n<code>{html.escape(msg)}</code>",
+                    reply_markup=active_job_keyboard(),
+                )
+            except Exception:
+                pass
 
         def on_login_result(acc: Dict[str, str], success: bool, detail: str, proxy_label: str) -> None:
             uid_raw = acc.get("uid", "")
@@ -4840,7 +5116,7 @@ class FBLoginTelegramBot:
             if success:
                 saved_pw = acc.get("pw") or target_pwd_val or ""
                 pw_updated = bool(acc.get("pw_changed"))
-                saved_secret = acc.get("secret_key") or acc.get("otp") or ""
+                saved_secret = str(acc.get("secret_key") or "").strip()
                 saved_cookies = acc.get("cookies", "")
                 country_code = acc.get("country") or detect_country_from_uid(uid_raw).upper() or "AUTO"
                 fb_uid_val = acc.get("fb_uid") or extract_fb_uid(uid_raw, saved_cookies)
@@ -4853,6 +5129,7 @@ class FBLoginTelegramBot:
                     "pw_changed": pw_updated,
                     "cookies": saved_cookies,
                     "secret_key": saved_secret,
+                    "2fa_enabled": bool(saved_secret or acc.get("2fa_enabled")),
                     "country": country_code,
                     "proxy": proxy_label,
                     "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -4897,14 +5174,14 @@ class FBLoginTelegramBot:
                     controller=ctrl,
                     headless=headless,
                     auto_close_after_submit=auto_close,
-                    proxy_resolver=resolve_proxy if proxies else None,
+                    proxy_resolver=resolve_proxy if active_proxies else None,
                     proxy_mandatory=mandatory,
                     proxy_warmup_seconds=warmup_secs,
                     target_password=target_pwd_val,
                     enable_2fa=auto_2fa_val,
                     require_pw_change=req_pw_change,
                     accept_series=acc_series_filter,
-                    proxy_pool_size=len(proxies),
+                    proxy_pool_size=len(active_proxies),
                 )
             finally:
                 final_text = (
@@ -4982,6 +5259,17 @@ class FBLoginTelegramBot:
                 self._send_admin_proxy(chat_id)
                 return
 
+            if mode == "user_set_proxy":
+                entries, errs = parse_proxy_entries(content)
+                if not entries:
+                    self.api.send_message(chat_id, f"<b>INVALID PROXY FILE</b>\n<code>{html.escape('; '.join(errs[:3]))}</code>")
+                    return
+                uid_int = int(user_id or chat_id)
+                self.db.set_user_proxies(uid_int, entries)
+                self.api.send_message(chat_id, f"<b>MY PROXY SAVED ({len(entries)})</b>")
+                self._send_user_proxy(chat_id, uid_int)
+                return
+
             if mode in ("admin_verify_good", "admin_reject_bad"):
                 if not self._is_admin(user_id):
                     return
@@ -5016,6 +5304,11 @@ class FBLoginTelegramBot:
         if cmd == "/settings" or norm == "SETTINGS":
             self.user_modes.pop(chat_id, None)
             self._send_settings(chat_id)
+            return
+
+        if cmd in ("/proxy", "/myproxy") or norm == "MY PROXY":
+            self.user_modes.pop(chat_id, None)
+            self._send_user_proxy(chat_id, user_id)
             return
 
         if cmd == "/wallet" or norm == "WALLET":
@@ -5145,6 +5438,20 @@ class FBLoginTelegramBot:
             self.db.set_proxies(entries)
             self.api.send_message(chat_id, f"<b>PROXY SAVED ({len(entries)})</b>")
             self._send_admin_proxy(chat_id)
+            return
+
+        if mode == "user_set_proxy":
+            entries, errs = parse_proxy_entries(text)
+            if not entries:
+                self.api.send_message(
+                    chat_id,
+                    f"<b>INVALID PROXY</b>\n━━━━━━━━━━━━━━\n<code>{html.escape('; '.join(errs[:3]))}</code>",
+                )
+                return
+            uid_int = int(user_id or chat_id)
+            self.db.set_user_proxies(uid_int, entries)
+            self.api.send_message(chat_id, f"<b>MY PROXY SAVED ({len(entries)})</b>")
+            self._send_user_proxy(chat_id, uid_int)
             return
 
         if mode == "admin_set_target_pwd":
@@ -5509,7 +5816,117 @@ class FBLoginTelegramBot:
                 self.api.answer_callback_query(cq_id, str(e), show_alert=True)
             return
 
-        # User Wallet, Details & Withdraw Callbacks
+        # User Wallet, Proxy, Details & Withdraw Callbacks
+        if data == "usr_proxy":
+            self.api.answer_callback_query(cq_id)
+            self._send_user_proxy(chat_id, user_id, edit_msg_id=msg_id)
+            return
+
+        if data == "usr_proxy_set":
+            self.user_modes[chat_id] = "user_set_proxy"
+            self.api.answer_callback_query(cq_id, "Send your proxy list")
+            self.api.send_message(
+                chat_id,
+                "<b>SET MY PROXY</b>\n━━━━━━━━━━━━━━\n"
+                "<code>host:port:user:pass</code>\n"
+                "<code>user:pass:host:port</code>\n"
+                "<code>http://user:pass@host:port</code>\n"
+                "<b>Send proxies as text or .txt file:</b>",
+            )
+            return
+
+        if data == "usr_proxy_clear":
+            uid_int = int(user_id or chat_id)
+            self.db.clear_user_proxies(uid_int)
+            self.api.answer_callback_query(cq_id, "My proxies cleared")
+            self._send_user_proxy(chat_id, uid_int, edit_msg_id=msg_id)
+            return
+
+        if data == "usr_proxy_toggle":
+            uid_int = int(user_id or chat_id)
+            ucfg = self.db.get_user_proxy_config(uid_int)
+            self.db.update_user_proxy_flag(uid_int, "enabled", not ucfg.get("enabled", True))
+            self.api.answer_callback_query(cq_id, "Updated")
+            self._send_user_proxy(chat_id, uid_int, edit_msg_id=msg_id)
+            return
+
+        if data == "usr_proxy_country":
+            uid_int = int(user_id or chat_id)
+            ucfg = self.db.get_user_proxy_config(uid_int)
+            self.db.update_user_proxy_flag(uid_int, "auto_country", not ucfg.get("auto_country", True))
+            self.api.answer_callback_query(cq_id, "Updated")
+            self._send_user_proxy(chat_id, uid_int, edit_msg_id=msg_id)
+            return
+
+        if data == "usr_proxy_test":
+            uid_int = int(user_id or chat_id)
+            ucfg = self.db.get_user_proxy_config(uid_int)
+            u_proxies = ucfg.get("proxies") or []
+            if not u_proxies:
+                self.api.answer_callback_query(cq_id, "No custom proxy set", show_alert=True)
+                return
+            self.api.answer_callback_query(cq_id, f"Testing {len(u_proxies)} proxy...")
+
+            def _u_probe_one(item: Tuple[int, Dict[str, str]]) -> Tuple[int, Dict[str, str], bool, Dict[str, str]]:
+                p_idx, entry = item
+                ok, geo = verify_proxy_geo(entry, timeout=8)
+                return p_idx, entry, ok, geo
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(u_proxies))) as pool:
+                u_results = list(pool.map(_u_probe_one, enumerate(u_proxies, start=1)))
+
+            live_cnt = sum(1 for _, _, ok, _ in u_results if ok)
+            dead_cnt = len(u_results) - live_cnt
+            lines = [f"<b>MY PROXY TEST: {live_cnt}/{len(u_results)} LIVE</b>\n━━━━━━━━━━━━━━"]
+            for p_idx, entry, ok, geo in u_results[:20]:
+                hp = f"{entry.get('host', '')}:{entry.get('port', '')}"
+                if ok:
+                    cc_lbl = (geo.get("country") or "AUTO").upper()
+                    ip_lbl = geo.get("ip") or "OK"
+                    lines.append(f"<b>[{p_idx}] OK</b> <code>{html.escape(hp)}</code> | <code>{html.escape(cc_lbl)} | {html.escape(ip_lbl)}</code>")
+                else:
+                    err_short = str(geo.get("raw") or "Failed")
+                    if "407" in err_short:
+                        err_lbl = "407 Auth Failed"
+                    elif "401" in err_short:
+                        err_lbl = "401 Unauthorized"
+                    else:
+                        err_lbl = err_short[:45]
+                    lines.append(f"<b>[{p_idx}] FAIL</b> <code>{html.escape(hp)}</code> | <code>{html.escape(err_lbl)}</code>")
+            if len(u_results) > 20:
+                lines.append(f"<b>+{len(u_results) - 20} more</b>")
+            kb_rows = []
+            if dead_cnt > 0:
+                kb_rows.append([{"text": _btn("🧹", f"REMOVE DEAD ({dead_cnt})"), "callback_data": "usr_proxy_prune"}])
+            kb_rows.append([{"text": _btn("🔙", "BACK"), "callback_data": "usr_proxy"}])
+            self.api.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": kb_rows})
+            return
+
+        if data == "usr_proxy_prune":
+            uid_int = int(user_id or chat_id)
+            ucfg = self.db.get_user_proxy_config(uid_int)
+            u_proxies = ucfg.get("proxies") or []
+            if not u_proxies:
+                self.api.answer_callback_query(cq_id, "No custom proxy set", show_alert=True)
+                return
+            self.api.answer_callback_query(cq_id, f"Cleaning dead proxies ({len(u_proxies)})...")
+
+            def _u_is_alive(entry: Dict[str, str]) -> bool:
+                ok, _ = verify_proxy_geo(entry, timeout=8)
+                return ok
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(u_proxies))) as pool:
+                statuses = list(pool.map(_u_is_alive, u_proxies))
+            alive = [p for p, ok in zip(u_proxies, statuses) if ok]
+            removed = len(u_proxies) - len(alive)
+            self.db.set_user_proxies(uid_int, alive)
+            self.api.send_message(
+                chat_id,
+                f"<b>MY DEAD PROXIES REMOVED</b>\n━━━━━━━━━━━━━━\n<b>Removed:</b> <code>{removed}</code> | <b>Active Kept:</b> <code>{len(alive)}</code>",
+            )
+            self._send_user_proxy(chat_id, uid_int)
+            return
+
         if data == "usr_details":
             self.api.answer_callback_query(cq_id)
             self._send_user_details(chat_id, user_id, edit_msg_id=msg_id)
@@ -5804,6 +6221,20 @@ class FBLoginTelegramBot:
                 try:
                     self.api.send_document(chat_id, fname, backup_bytes, caption="Full Bot Database Backup", mime_type="application/json")
                     self.api.answer_callback_query(cq_id, "Backup sent")
+                except Exception as exc:
+                    self.api.answer_callback_query(cq_id, str(exc), show_alert=True)
+                return
+            if data == "adm_export_master":
+                master_bytes = self.db.export_master_data_bytes()
+                try:
+                    self.api.send_document(
+                        chat_id,
+                        "bot_all_data.txt",
+                        master_bytes,
+                        caption="Master Bot Data File (bot_all_data.txt)",
+                        mime_type="text/plain",
+                    )
+                    self.api.answer_callback_query(cq_id, "Master data file sent")
                 except Exception as exc:
                     self.api.answer_callback_query(cq_id, str(exc), show_alert=True)
                 return
@@ -6125,7 +6556,7 @@ class FBLoginTelegramBot:
         self._start_health_server()
         me = self.api.get_me()
         username = me.get("username", "unknown")
-        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "48")))
+        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "64")))
         print(f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...")
         offset: Optional[int] = None
         stop_bg = threading.Event()
