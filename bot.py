@@ -44,7 +44,31 @@ except ImportError:
 DEFAULT_ADMIN_IDS = {7831629041}
 DATA_FILE = Path(__file__).resolve().parent / "bot_data.json"
 MASTER_DATA_FILE = Path(__file__).resolve().parent / "bot_all_data.txt"
-MAX_CONCURRENT_BROWSERS = max(1, int(os.environ.get("MAX_CONCURRENT_BROWSERS", "25")))
+def _default_max_concurrent_browsers() -> int:
+    env_val = os.environ.get("MAX_CONCURRENT_BROWSERS", "").strip()
+    if env_val.isdigit() and int(env_val) > 0:
+        return int(env_val)
+    mem_mb = 0
+    for cg_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = Path(cg_path).read_text(encoding="utf-8").strip()
+            if raw.isdigit():
+                val = int(raw)
+                if 0 < val < (1 << 50):
+                    mem_mb = val // (1024 * 1024)
+                    break
+        except Exception:
+            pass
+    if mem_mb and mem_mb <= 700:
+        return 2
+    if mem_mb and mem_mb <= 1500:
+        return 4
+    if os.environ.get("RENDER"):
+        return 2
+    return 25
+
+
+MAX_CONCURRENT_BROWSERS = _default_max_concurrent_browsers()
 _BROWSER_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_BROWSERS)
 _CHROMEDRIVER_INIT_LOCK = threading.Lock()
 
@@ -2681,6 +2705,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     options.add_argument("--window-size=1366,768")
                     options.add_argument("--disable-gpu")
                     options.add_argument("--disable-software-rasterizer")
+                    options.add_argument("--renderer-process-limit=2")
+                    options.add_argument("--js-flags=--max-old-space-size=192")
                 else:
                     options.add_argument("--start-maximized")
 
@@ -6825,6 +6851,8 @@ class FBLoginTelegramBot:
     @staticmethod
     def _start_health_server() -> None:
         port_raw = os.environ.get("PORT", "").strip()
+        if not port_raw and os.environ.get("RENDER"):
+            port_raw = "10000"
         if not port_raw or not port_raw.isdigit():
             return
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6836,22 +6864,58 @@ class FBLoginTelegramBot:
                 self.end_headers()
                 self.wfile.write(b'{"status":"ok"}')
 
+            def do_HEAD(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+
             def log_message(self, format: str, *args: Any) -> None:
                 pass
 
         port = int(port_raw)
         srv = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        print(f"[TelegramBot] Health HTTP server listening on 0.0.0.0:{port}")
+        print(f"[TelegramBot] Health HTTP server listening on 0.0.0.0:{port}", flush=True)
+
+    @staticmethod
+    def _start_render_keepalive(stop_event: threading.Event) -> None:
+        ext_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        if not ext_url:
+            return
+        health_url = f"{ext_url}/health"
+
+        def pinger() -> None:
+            while not stop_event.is_set():
+                try:
+                    urllib.request.urlopen(health_url, timeout=10).read()
+                except Exception:
+                    pass
+                stop_event.wait(240)
+
+        threading.Thread(target=pinger, daemon=True).start()
+        print(f"[TelegramBot] Render keepalive active -> {health_url}", flush=True)
 
     def run_forever(self) -> None:
         self._start_health_server()
-        me = self.api.get_me()
-        username = me.get("username", "unknown")
-        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "64")))
-        print(f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...")
-        offset: Optional[int] = None
         stop_bg = threading.Event()
+        self._start_render_keepalive(stop_bg)
+
+        username = "unknown"
+        while True:
+            try:
+                me = self.api.get_me()
+                username = me.get("username", "unknown")
+                break
+            except Exception as exc:
+                print(f"[TelegramBot] Waiting for Telegram API ({exc})...", flush=True)
+                time.sleep(5)
+
+        workers = max(8, int(os.environ.get("BOT_WORKER_THREADS", "64")))
+        print(
+            f"[TelegramBot] Connected as @{username} (workers={workers}, max_browsers={MAX_CONCURRENT_BROWSERS}). Polling...",
+            flush=True,
+        )
+        offset: Optional[int] = None
 
         def due_watcher() -> None:
             while not stop_bg.is_set():
@@ -6868,10 +6932,10 @@ class FBLoginTelegramBot:
                     try:
                         offset, _ = self.run_once(timeout=25, offset=offset, executor=pool)
                     except KeyboardInterrupt:
-                        print("\n[TelegramBot] Stopped by user.")
+                        print("\n[TelegramBot] Stopped by user.", flush=True)
                         break
                     except Exception as exc:
-                        print(f"[TelegramBot] Polling error: {exc}")
+                        print(f"[TelegramBot] Polling error: {exc}", flush=True)
                         time.sleep(3)
             finally:
                 stop_bg.set()

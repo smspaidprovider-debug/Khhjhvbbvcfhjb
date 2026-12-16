@@ -3,12 +3,13 @@ services:
     name: fb-otp-sel-bot
     runtime: docker
     plan: free
+    healthCheckPath: /health
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: TELEGRAM_ADMIN_IDS
         value: "7831629041"
       - key: MAX_CONCURRENT_BROWSERS
-        value: "5"
+        value: "2"
       - key: BOT_WORKER_THREADS
         value: "64"
