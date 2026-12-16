@@ -89,7 +89,7 @@ class BotDatabase:
                 "enabled": True,
                 "mandatory": True,
                 "auto_country": True,
-                "warmup_seconds": 5,
+                "warmup_seconds": 3,
                 "proxies": [],  # list of {"host": ..., "port": ..., "username": ..., "password": ...}
                 "rr_index": 0,
             },
@@ -262,7 +262,7 @@ class BotDatabase:
         with self._lock:
             s = self.data["settings"].get(key)
             if not s:
-                s = {"headless": False, "auto_close": False, "auto_screenshot": True}
+                s = {"headless": True, "auto_close": True, "auto_screenshot": True}
                 self.data["settings"][key] = s
                 self._save()
             return dict(s)
@@ -271,7 +271,7 @@ class BotDatabase:
         key = str(chat_id)
         with self._lock:
             s = self.data["settings"].setdefault(
-                key, {"headless": False, "auto_close": False, "auto_screenshot": True}
+                key, {"headless": True, "auto_close": True, "auto_screenshot": True}
             )
             s[field] = value
             self._save()
@@ -795,7 +795,6 @@ class BotDatabase:
                 return None
             idx = self.data["proxy"].get("rr_index", 0) % len(proxies)
             self.data["proxy"]["rr_index"] = (idx + 1) % len(proxies)
-            self._save()
             return dict(proxies[idx])
 
     def record_login(self, user_id: int, account_uid: str, success: bool, detail: str, proxy_label: str) -> None:
@@ -1208,6 +1207,20 @@ def verify_proxy_geo(proxy_entry: Dict[str, str], timeout: int = 10) -> Tuple[bo
                         last_err = txt[:140]
         except Exception as exc:
             last_err = str(exc)
+            err_low = last_err.lower()
+            if any(
+                fatal in err_low
+                for fatal in (
+                    "407",
+                    "proxy authentication",
+                    "401",
+                    "connection refused",
+                    "name or service not known",
+                    "failed to resolve",
+                    "missing dependencies for socks",
+                )
+            ):
+                break
             continue
     return False, {"ip": "", "country": "", "raw": last_err}
 
@@ -1667,7 +1680,7 @@ def run_facebook_login_batch(
     auto_close_after_submit: bool = False,
     proxy_resolver: Optional[Callable[[str], Optional[Dict[str, str]]]] = None,
     proxy_mandatory: bool = False,
-    proxy_warmup_seconds: int = 7,
+    proxy_warmup_seconds: int = 3,
     target_password: Optional[str] = None,
     enable_2fa: bool = False,
     require_pw_change: bool = True,
@@ -1863,6 +1876,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
                 "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
                 "//span[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue')]",
+                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'confirm') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'next')]",
+                "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'confirm') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'next'))]",
                 "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'submit')]",
             ]
             clicked = False
@@ -1936,8 +1951,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 proxy_ok = False
                 geo_info: Dict[str, str] = {}
                 fallback_pair: Optional[Tuple[Dict[str, str], Dict[str, str]]] = None
-                attempts = max(3, min(max(1, int(proxy_pool_size)) * 2, 18))
+                attempts = 2 if proxy_pool_size <= 1 else max(2, min(int(proxy_pool_size) + 2, 6))
                 for attempt in range(attempts):
+                    if ctrl.stop_event.is_set() or ctrl.next_event.is_set():
+                        break
                     if attempt > 0 and proxy_resolver:
                         cand = proxy_resolver(uid)
                         if cand:
@@ -1945,11 +1962,11 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     notify(
                         f"[{idx}/{total}] Checking proxy {attempt + 1}/{attempts} ({(proxy_info.get('country') or 'auto').upper()})..."
                     )
-                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=7)
+                    proxy_ok, geo_info = verify_proxy_geo(proxy_info, timeout=5)
                     if not proxy_ok and isinstance(proxy_info.get("raw_entry"), dict):
                         raw_e = dict(proxy_info["raw_entry"])
                         if raw_e.get("username") != proxy_info.get("username"):
-                            raw_ok, raw_geo = verify_proxy_geo(raw_e, timeout=7)
+                            raw_ok, raw_geo = verify_proxy_geo(raw_e, timeout=5)
                             if raw_ok:
                                 proxy_ok = True
                                 geo_info = raw_geo
@@ -2077,7 +2094,13 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         break
                     try:
                         drv.get(s_url)
-                        time.sleep(1.8)
+                        for _ in range(6):
+                            time.sleep(0.25)
+                            try:
+                                if drv.find_elements(By.CSS_SELECTOR, "input[type='password']") or extract_2fa_secret_from_driver(drv):
+                                    break
+                            except Exception:
+                                break
 
                         # Select Facebook profile in Accounts Center if prompted
                         if "accountscenter.facebook.com" in (drv.current_url or "").lower():
@@ -2164,9 +2187,18 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
 
                         totp_now = generate_otp(secret_found)
                         set_input_value(drv, otp_box, totp_now)
-                        time.sleep(0.4)
+                        time.sleep(0.25)
                         click_continue_or_enter(drv, otp_box)
-                        time.sleep(2.0)
+                        for _ in range(8):
+                            time.sleep(0.25)
+                            try:
+                                pg_low_now = (drv.page_source or "").lower()
+                                if any(ok in pg_low_now for ok in ("two-factor authentication is on", "all set", "enabled", "turned on", "done")):
+                                    break
+                                if find_otp_field(drv) is None:
+                                    break
+                            except Exception:
+                                break
 
                         # Click final "Done" button if displayed
                         for done_xp in (
@@ -2176,7 +2208,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             for del_btn in drv.find_elements(By.XPATH, done_xp):
                                 if del_btn and del_btn.is_displayed():
                                     safe_click(drv, del_btn)
-                                    time.sleep(1.0)
+                                    time.sleep(0.5)
                                     break
 
                         page_after = (drv.page_source or "").lower()
@@ -2225,6 +2257,10 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                 options.add_argument("--mute-audio")
                 options.add_argument("--no-sandbox")
                 options.add_argument("--disable-dev-shm-usage")
+                options.add_argument("--disable-background-timer-throttling")
+                options.add_argument("--disable-renderer-backgrounding")
+                options.add_argument("--disable-backgrounding-occluded-windows")
+                options.add_argument("--disable-popup-blocking")
                 options.add_argument("--disable-blink-features=AutomationControlled")
                 try:
                     options.add_experimental_option("excludeSwitches", ["enable-logging"])
@@ -2250,12 +2286,15 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                     notify(f"[{idx}/{total}] Proxy ready: {proxy_label} ({proxy_warmup_seconds}s)...")
                     if p_user:
                         options.add_argument(
-                            "--disable-features=ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled"
+                            "--disable-features=ExtensionManifestV2Unsupported,ExtensionManifestV2Disabled,TranslateUI"
                         )
                         ext_dir = create_chrome_proxy_extension(p_host, p_port, p_user, p_pass, scheme=p_scheme)
                         options.add_argument(f"--load-extension={ext_dir}")
                     else:
+                        options.add_argument("--disable-features=TranslateUI")
                         options.add_argument(f"--proxy-server={p_scheme}://{p_host}:{p_port}")
+                else:
+                    options.add_argument("--disable-features=TranslateUI")
 
                 driver = webdriver.Chrome(service=service, options=options)
                 try:
@@ -2306,118 +2345,171 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         if id_el is None:
                             continue
 
-                        set_input_value(driver, id_el, uid)
-                        time.sleep(0.15)
-                        notify(f"[{idx}/{total}] Searching FB account for {uid}...")
-                        search_clicked = False
-                        for s_by, s_val in (
-                            (By.ID, "did_submit"),
-                            (By.NAME, "did_submit"),
-                            (By.CSS_SELECTOR, "button[type='submit']"),
-                            (By.CSS_SELECTOR, "input[type='submit']"),
-                            (By.XPATH, "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'search')]"),
-                        ):
-                            try:
-                                for sb in driver.find_elements(s_by, s_val):
-                                    if sb and sb.is_displayed() and safe_click(driver, sb):
-                                        search_clicked = True
-                                        break
-                                if search_clicked:
-                                    break
-                            except Exception:
-                                continue
-                        if not search_clicked:
-                            try:
-                                id_el.send_keys(Keys.ENTER)
-                            except Exception:
-                                pass
+                        search_candidates = [uid]
+                        compact_uid = re.sub(r"[\s\-().]", "", uid)
+                        if compact_uid.isdigit() and not uid.strip().startswith("+"):
+                            search_candidates.append(f"+{compact_uid}")
 
-                        # Fast step-by-step recovery navigation (This is my account -> SMS/Code option -> Continue -> OTP input)
-                        for _ in range(18):
-                            if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
-                                break
-                            time.sleep(0.4)
-                            dismiss_cookie_banner(driver)
-                            code_field = find_otp_field(driver, exclude_elements=(id_el,))
-                            if code_field is not None:
+                        id_el = None
+                        for sc_idx, cand_uid in enumerate(search_candidates):
+                            if sc_idx > 0:
+                                account_missing = False
+                                driver.get(r_url)
+                                dismiss_cookie_banner(driver)
+                            id_el = find_first_clickable(driver, wait, identify_locators)
+                            if id_el is None:
                                 break
 
-                            try:
-                                pg_low = (driver.page_source or "").lower()
-                            except Exception:
-                                pg_low = ""
-                            if any(
-                                nf in pg_low
-                                for nf in (
-                                    "no search results",
-                                    "your search did not return any results",
-                                    "couldn't find your account",
-                                    "no account found",
-                                )
-                            ):
-                                account_missing = True
-                                break
-
-                            step_acted = False
-                            # 1) "This is my account" account confirmation list
-                            for acc_xp in (
-                                "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
-                                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
-                                "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                            set_input_value(driver, id_el, cand_uid)
+                            time.sleep(0.1)
+                            notify(f"[{idx}/{total}] Searching FB account for {cand_uid}...")
+                            search_clicked = False
+                            for s_by, s_val in (
+                                (By.ID, "did_submit"),
+                                (By.NAME, "did_submit"),
+                                (By.CSS_SELECTOR, "button[type='submit']"),
+                                (By.CSS_SELECTOR, "input[type='submit']"),
+                                (By.XPATH, "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'search')]"),
                             ):
                                 try:
-                                    for ab in driver.find_elements(By.XPATH, acc_xp):
-                                        if ab and ab.is_displayed() and safe_click(drv=driver, el=ab):
-                                            step_acted = True
+                                    for sb in driver.find_elements(s_by, s_val):
+                                        if sb and sb.is_displayed() and safe_click(driver, sb):
+                                            search_clicked = True
                                             break
-                                    if step_acted:
+                                    if search_clicked:
                                         break
                                 except Exception:
                                     continue
-                            if step_acted:
-                                continue
-
-                            # 2) Choose SMS / WhatsApp / OTP radio delivery option if radios are shown
-                            try:
-                                radios = [
-                                    r for r in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']")
-                                    if r and r.is_enabled()
-                                ]
-                                if radios:
-                                    picked = None
-                                    for r in radios:
-                                        rv = ((r.get_attribute("value") or "") + " " + (r.get_attribute("id") or "")).lower()
-                                        if any(k in rv for k in ("sms", "whatsapp", "phone", "send_sms")):
-                                            picked = r
-                                            break
-                                    if picked is None:
-                                        picked = next((r for r in radios if r.is_selected()), radios[0])
-                                    if picked and not picked.is_selected():
-                                        safe_click(driver, picked)
-                                        time.sleep(0.2)
-                            except Exception:
-                                pass
-
-                            # 3) Click Continue / Send code / Next button in recovery dialog
-                            for cont_xp in (
-                                "//button[@name='reset_action']",
-                                "//button[@type='submit' and not(@name='did_submit')]",
-                                "//input[@type='submit' and not(@name='did_submit')]",
-                                "//a[contains(@href, '/recover/code') or contains(@href, 'send_sms')]",
-                                "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code'))]",
-                                "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code')]",
-                            ):
+                            if not search_clicked:
                                 try:
-                                    for cb in driver.find_elements(By.XPATH, cont_xp):
-                                        if cb and cb.is_displayed():
-                                            # Avoid clicking "Continue as ..." unless no other submit exists
-                                            if safe_click(driver, cb):
+                                    id_el.send_keys(Keys.ENTER)
+                                except Exception:
+                                    pass
+
+                            # Fast step-by-step recovery navigation (This is my account -> Try another way -> SMS/Code option -> Continue -> OTP input)
+                            try_another_clicks = 0
+                            for _ in range(18):
+                                if ctrl.stop_event.is_set() or ctrl.next_event.is_set() or not is_browser_open(driver):
+                                    break
+                                time.sleep(0.3)
+                                dismiss_cookie_banner(driver)
+                                code_field = find_otp_field(driver, exclude_elements=(id_el,))
+                                if code_field is not None:
+                                    break
+
+                                try:
+                                    pg_low = (driver.page_source or "").lower()
+                                except Exception:
+                                    pg_low = ""
+                                if any(
+                                    nf in pg_low
+                                    for nf in (
+                                        "no search results",
+                                        "your search did not return any results",
+                                        "couldn't find your account",
+                                        "no account found",
+                                    )
+                                ):
+                                    account_missing = True
+                                    break
+
+                                step_acted = False
+                                # 1) "This is my account" account confirmation list
+                                for acc_xp in (
+                                    "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                                    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                                    "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'this is my account')]",
+                                ):
+                                    try:
+                                        for ab in driver.find_elements(By.XPATH, acc_xp):
+                                            if ab and ab.is_displayed() and safe_click(drv=driver, el=ab):
                                                 step_acted = True
                                                 break
-                                    if step_acted:
-                                        break
-                                except Exception:
+                                        if step_acted:
+                                            break
+                                    except Exception:
+                                        continue
+                                if step_acted:
                                     continue
+
+                                # 2) Choose SMS / WhatsApp / OTP radio delivery option (check both attributes and label text)
+                                radios = []
+                                try:
+                                    radios = [
+                                        r for r in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']")
+                                        if r and r.is_enabled()
+                                    ]
+                                    if radios:
+                                        picked = None
+                                        for r in radios:
+                                            lbl_txt = ""
+                                            try:
+                                                lbl_txt = driver.execute_script(
+                                                    "var el=arguments[0],c=el.closest('label')||el.parentElement;"
+                                                    "return c?(c.innerText||''):'';",
+                                                    r,
+                                                ) or ""
+                                            except Exception:
+                                                lbl_txt = ""
+                                            rv = (
+                                                (r.get_attribute("value") or "")
+                                                + " "
+                                                + (r.get_attribute("id") or "")
+                                                + " "
+                                                + lbl_txt
+                                            ).lower()
+                                            if any(k in rv for k in ("sms", "whatsapp", "phone", "send_sms", "text message")):
+                                                picked = r
+                                                break
+                                        if picked is None:
+                                            picked = next((r for r in radios if r.is_selected()), radios[0])
+                                        if picked and not picked.is_selected():
+                                            safe_click(driver, picked)
+                                            time.sleep(0.15)
+                                except Exception:
+                                    pass
+
+                                # 2b) Click "Try another way" if Facebook first asks for password or other verification before SMS radios
+                                if not radios and try_another_clicks < 2:
+                                    for taw_xp in (
+                                        "//a[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'try another way')]",
+                                        "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'try another way')]",
+                                        "//div[@role='button' and contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'try another way')]",
+                                    ):
+                                        try:
+                                            for tb in driver.find_elements(By.XPATH, taw_xp):
+                                                if tb and tb.is_displayed() and safe_click(driver, tb):
+                                                    try_another_clicks += 1
+                                                    step_acted = True
+                                                    break
+                                            if step_acted:
+                                                break
+                                        except Exception:
+                                            continue
+                                if step_acted:
+                                    continue
+
+                                # 3) Click Continue / Send code / Next button in recovery dialog
+                                for cont_xp in (
+                                    "//button[@name='reset_action']",
+                                    "//button[@type='submit' and not(@name='did_submit')]",
+                                    "//input[@type='submit' and not(@name='did_submit')]",
+                                    "//a[contains(@href, '/recover/code') or contains(@href, 'send_sms')]",
+                                    "//div[@role='button' and (contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code'))]",
+                                    "//button[contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'continue') or contains(translate(., 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'send code')]",
+                                ):
+                                    try:
+                                        for cb in driver.find_elements(By.XPATH, cont_xp):
+                                            if cb and cb.is_displayed() and safe_click(driver, cb):
+                                                step_acted = True
+                                                break
+                                        if step_acted:
+                                            break
+                                    except Exception:
+                                        continue
+
+                            if code_field is not None or not account_missing:
+                                break
 
                         if code_field is not None or account_missing:
                             break
@@ -2427,11 +2519,11 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         notify(f"[{idx}/{total}] Account not found ({uid})")
                     elif code_field is not None and not ctrl.stop_event.is_set():
                         # Mandatory geo-proxy stabilization BEFORE pasting & confirming OTP
-                        pre_otp_wait = max(3, min(10, int(proxy_warmup_seconds)))
+                        pre_otp_wait = max(1, min(10, int(proxy_warmup_seconds)))
                         notify(f"[{idx}/{total}] Holding proxy {pre_otp_wait}s before OTP confirm...")
                         if sleep_interruptible(pre_otp_wait) and is_browser_open(driver):
                             set_input_value(driver, code_field, otp_to_fill)
-                            time.sleep(0.35)
+                            time.sleep(0.25)
                             click_continue_or_enter(driver, code_field)
                             otp_submitted = True
 
@@ -2439,7 +2531,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             for _ in range(15):
                                 if ctrl.stop_event.is_set() or not is_browser_open(driver):
                                     break
-                                time.sleep(0.4)
+                                time.sleep(0.35)
                                 try:
                                     cur_post_url = (driver.current_url or "").lower()
                                     pg_post = (driver.page_source or "").lower()
@@ -2473,9 +2565,16 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                     if target_password:
                                         for npi in new_pw_inputs:
                                             set_input_value(driver, npi, target_password)
-                                        time.sleep(0.3)
+                                        time.sleep(0.25)
                                         click_continue_or_enter(driver, new_pw_inputs[0])
-                                        time.sleep(1.8)
+                                        for _ in range(10):
+                                            time.sleep(0.3)
+                                            try:
+                                                if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
+                                                    has_c_user = True
+                                                    break
+                                            except Exception:
+                                                pass
                                         pwd_already_updated = True
                                         pw_changed = True
                                         final_password = target_password
@@ -2489,7 +2588,7 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         ):
                                             for skb in driver.find_elements(By.XPATH, sk_xp):
                                                 if skb and skb.is_displayed() and safe_click(driver, skb):
-                                                    time.sleep(1.2)
+                                                    time.sleep(1.0)
                                                     break
                                     break
 
@@ -2608,15 +2707,22 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         if code_field is None:
                             notify(f"[{idx}/{total}] 2FA field not found ({uid})")
                         else:
-                            pre_otp_wait = max(3, min(10, int(proxy_warmup_seconds)))
+                            pre_otp_wait = max(1, min(10, int(proxy_warmup_seconds)))
                             notify(f"[{idx}/{total}] Holding proxy {pre_otp_wait}s before OTP confirm...")
                             if sleep_interruptible(pre_otp_wait) and is_browser_open(driver):
                                 totp_code = direct_otp if direct_otp else generate_otp(secret_key)
                                 notify(f"[{idx}/{total}] Filling 2FA: {totp_code}")
                                 set_input_value(driver, code_field, totp_code)
-                                time.sleep(0.4)
+                                time.sleep(0.3)
                                 click_continue_or_enter(driver, code_field)
-                                time.sleep(1.8)
+                                for _ in range(8):
+                                    time.sleep(0.25)
+                                    try:
+                                        if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
+                                            has_c_user = True
+                                            break
+                                    except Exception:
+                                        pass
                                 otp_submitted = True
                                 notify(f"[{idx}/{total}] 2FA submitted ({uid})")
                                 # Handle optional "Trust this device" / "Save browser" step
@@ -2629,15 +2735,21 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         ):
                                             for tb in driver.find_elements(By.XPATH, tb_xpath):
                                                 if tb.is_displayed() and safe_click(driver, tb):
-                                                    time.sleep(1.5)
+                                                    time.sleep(1.0)
                                                     break
                                 except Exception:
                                     pass
                     else:
-                        for _ in range(8):
-                            time.sleep(0.35)
+                        for _ in range(10):
+                            time.sleep(0.25)
                             try:
+                                if any(c.get("name") == "c_user" and c.get("value") for c in driver.get_cookies()):
+                                    has_c_user = True
+                                    break
                                 if "/login" not in (driver.current_url or "").lower():
+                                    break
+                                errs_el = driver.find_elements(By.CSS_SELECTOR, "#error_box, div[data-testid='royal_login_error']")
+                                if any(e.is_displayed() for e in errs_el):
                                     break
                             except Exception:
                                 break
@@ -2717,7 +2829,13 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                 break
                             try:
                                 driver.get(ch_url)
-                                time.sleep(1.6)
+                                for _ in range(6):
+                                    time.sleep(0.25)
+                                    try:
+                                        if driver.find_elements(By.CSS_SELECTOR, "input[type='password']"):
+                                            break
+                                    except Exception:
+                                        break
 
                                 # Accounts Center often asks to select the Facebook profile before showing password inputs
                                 vis_check = [
@@ -2800,43 +2918,47 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                                         break
 
                                 if submitted_pw:
-                                    time.sleep(2.2)
                                     err_found = False
                                     confirmed = False
-                                    try:
-                                        page_low = (driver.page_source or "").lower()
-                                        after_url = (driver.current_url or "").lower()
-                                        err_phrases = (
-                                            "incorrect password",
-                                            "password you entered is incorrect",
-                                            "passwords don't match",
-                                            "passwords do not match",
-                                            "at least 6 characters",
-                                            "too short",
-                                            "create a stronger password",
-                                            "you can't make this change",
-                                            "something went wrong",
-                                            "try again later",
-                                        )
-                                        if any(ep in page_low for ep in err_phrases):
-                                            err_found = True
-                                        ok_phrases = (
-                                            "password changed",
-                                            "you changed your password",
-                                            "password has been changed",
-                                            "changes saved",
-                                        )
-                                        still_pw_inputs = [
-                                            el
-                                            for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
-                                            if el and el.is_displayed()
-                                        ]
-                                        if any(okp in page_low for okp in ok_phrases):
-                                            confirmed = True
-                                        elif not still_pw_inputs or (after_url != ch_url.lower() and "/password/change" not in after_url):
-                                            confirmed = True
-                                    except Exception:
-                                        pass
+                                    err_phrases = (
+                                        "incorrect password",
+                                        "password you entered is incorrect",
+                                        "passwords don't match",
+                                        "passwords do not match",
+                                        "at least 6 characters",
+                                        "too short",
+                                        "create a stronger password",
+                                        "you can't make this change",
+                                        "something went wrong",
+                                        "try again later",
+                                    )
+                                    ok_phrases = (
+                                        "password changed",
+                                        "you changed your password",
+                                        "password has been changed",
+                                        "changes saved",
+                                    )
+                                    for _ in range(9):
+                                        time.sleep(0.25)
+                                        try:
+                                            page_low = (driver.page_source or "").lower()
+                                            after_url = (driver.current_url or "").lower()
+                                            if any(ep in page_low for ep in err_phrases):
+                                                err_found = True
+                                                break
+                                            still_pw_inputs = [
+                                                el
+                                                for el in driver.find_elements(By.CSS_SELECTOR, "input[type='password']")
+                                                if el and el.is_displayed()
+                                            ]
+                                            if any(okp in page_low for okp in ok_phrases):
+                                                confirmed = True
+                                                break
+                                            if not still_pw_inputs or (after_url != ch_url.lower() and "/password/change" not in after_url):
+                                                confirmed = True
+                                                break
+                                        except Exception:
+                                            pass
                                     if confirmed and not err_found:
                                         pwd_change_success = True
                                         final_password = target_password
@@ -2916,8 +3038,9 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                         except Exception:
                             pass
 
-                if auto_close_after_submit or headless:
-                    wipe_browser_data(driver)
+                if auto_close_after_submit or effective_headless:
+                    if is_browser_open(driver):
+                        wipe_browser_data(driver)
                     try:
                         driver.quit()
                     except Exception:
@@ -2954,7 +3077,8 @@ el.dispatchEvent(new Event('change', {bubbles:true}));
                             pass
             finally:
                 if driver is not None:
-                    wipe_browser_data(driver)
+                    if is_browser_open(driver):
+                        wipe_browser_data(driver)
                     try:
                         driver.quit()
                     except Exception:
@@ -3986,7 +4110,7 @@ class FBLoginTelegramBot:
             f"<b>Pool:</b> <code>{html.escape(sample)}</code>\n"
             f"<b>Mandatory:</b> <code>{'ON' if cfg.get('mandatory', True) else 'OFF'}</code>\n"
             f"<b>Auto Country:</b> <code>{'ON' if cfg.get('auto_country', True) else 'OFF'}</code>\n"
-            f"<b>Warmup Delay:</b> <code>{int(cfg.get('warmup_seconds', 7))}s</code>"
+            f"<b>Warmup Delay:</b> <code>{int(cfg.get('warmup_seconds', 3))}s</code>"
         )
         kb = admin_proxy_keyboard(cfg)
         if edit_msg_id:
@@ -4640,7 +4764,7 @@ class FBLoginTelegramBot:
         proxies = proxy_cfg.get("proxies") or []
         mandatory = bool(proxy_cfg.get("mandatory", True))
         auto_country = bool(proxy_cfg.get("auto_country", True))
-        warmup_secs = int(proxy_cfg.get("warmup_seconds", 7))
+        warmup_secs = int(proxy_cfg.get("warmup_seconds", 3))
         target_pwd_val = self.db.get_target_password()
         auto_2fa_val = self.db.get_auto_2fa()
         req_pw_change = bool(bcfg.get("require_pw_change", True))
@@ -5469,8 +5593,8 @@ class FBLoginTelegramBot:
                 return
             if data == "adm_proxy_warmup":
                 cfg = self.db.get_proxy_config()
-                cur = int(cfg.get("warmup_seconds", 5))
-                nxt = 5 if cur < 5 else (7 if cur == 5 else (10 if cur == 7 else 3))
+                cur = int(cfg.get("warmup_seconds", 3))
+                nxt = 3 if cur < 3 else (5 if cur == 3 else (7 if cur == 5 else (10 if cur == 7 else 3)))
                 self.db.update_proxy_flag("warmup_seconds", nxt)
                 self.api.answer_callback_query(cq_id, f"Warmup {nxt}s")
                 self._send_admin_proxy(chat_id, edit_msg_id=msg_id)

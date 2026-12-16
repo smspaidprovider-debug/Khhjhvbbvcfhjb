@@ -11,4 +11,4 @@ services:
       - key: MAX_CONCURRENT_BROWSERS
         value: "3"
       - key: BOT_WORKER_THREADS
-        value: "16"
+        value: "32"
